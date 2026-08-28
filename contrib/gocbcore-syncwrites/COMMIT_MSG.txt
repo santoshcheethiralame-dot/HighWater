@@ -1,0 +1,74 @@
+GOCBC-XXXX: Add DCP SyncWrite support to the consumer
+
+Motivation
+----------
+A gocbcore DCP consumer cannot observe SyncWrites.
+
+Once a durable write is in play the server no longer sends it as
+CMD_DCPMUTATION. It sends CMD_DCPPREPARE (0x60) followed by CMD_DCPCOMMIT
+(0x62) or CMD_DCPABORT (0x63). gocbcore does not define those opcodes and
+dcpcomponent handles only snapshot marker, mutation, deletion, expiration,
+event, stream end, OSO snapshot and seqno advanced. Anything else is dropped.
+
+The library also never sends the enable_sync_writes DCP control, which
+DcpProducer::control uses to set supportsSyncReplication and to raise
+maxMarkerVersion to V2_0.
+
+The combination is worse than a missing feature. A caller who negotiates sync
+writes by other means finds that durable writes stop appearing entirely rather
+than becoming visible, with no error to explain it. Measured against Couchbase
+Server 8.0.2 with 64 durable writes at majority: 0 mutations observed, all of
+them silently discarded as unhandled opcodes.
+
+This blocks any consumer that needs to observe durability state - change-data
+capture that must distinguish committed from aborted, replication tooling, and
+correctness testing of the durability protocol itself.
+
+Modifications
+-------------
+Four additive changes.
+
+1. memd: define CmdDcpPrepare (0x60), CmdDcpSeqnoAcknowledged (0x61),
+   CmdDcpCommit (0x62) and CmdDcpAbort (0x63), with their Name() entries.
+
+2. memd/cidsupporttable.go: add prepare, commit and abort to cidSupportedOps.
+   Without this the packet layer does not strip the leading ULEB128 collection
+   ID, so keys arrive with a binary prefix and CollectionID is always zero. The
+   failure is silent and produces plausible-looking keys rather than an error.
+
+3. DCPConfig.UseSyncWrites, which sends the enable_sync_writes control. It is
+   sent before max_marker_version, since the server may raise the marker version
+   as a side effect and never lowers an explicitly requested V2_2. The server
+   rejects enable_sync_writes when multiple stream requests are in use, so this
+   is not compatible with UseStreamID; that is documented on the field.
+
+4. dcpcomponent decodes the three messages and delivers them through a new
+   optional interface, StreamObserverSyncWrites, dispatched by type assertion.
+
+   Prepare extras are 31 bytes: by_seqno, rev_seqno, flags, expiration,
+   lock_time, NRU, deleted, durability level. Commit and abort extras are 16
+   bytes: prepared_seqno plus commit_seqno or abort_seqno. Short packets are
+   logged and skipped rather than panicking on a slice bound.
+
+   CmdDcpSeqnoAcknowledged is defined but not handled: it flows consumer to
+   producer, so a passive observer never receives it.
+
+The new behaviour is opt-in twice over. Nothing changes unless a caller sets
+UseSyncWrites, and a StreamObserver that does not implement the new interface
+continues to ignore these messages exactly as before. No existing implementation
+needs updating.
+
+Result
+------
+A consumer that sets DCPConfig.UseSyncWrites and implements
+StreamObserverSyncWrites observes each durable write from prepare to its commit
+or abort.
+
+Verified against Couchbase Server 8.0.2 Enterprise, 3 nodes, Magma, 128
+vBuckets: 64 durable writes at majority yield 64 prepares and 64 commits, with
+no orphaned resolutions. Under repeated node kills the accounting still balances
+- 4934 prepares resolving to 4888 commits and 45 aborts with 1 pending - and the
+aborts correlate exactly with the operations their clients were told were
+ambiguous.
+
+Change-Id: I0000000000000000000000000000000000000000

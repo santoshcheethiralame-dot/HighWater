@@ -1,0 +1,278 @@
+diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/dcp_syncwrites.go /home/santosh/gocbcore-patched/dcp_syncwrites.go
+--- a/dcp_syncwrites.go	1970-01-01 00:00:00.000000000 +0000
++++ b/dcp_syncwrites.go	2026-08-28 08:32:03.366278253 +0000
+@@ -0,0 +1,82 @@
++package gocbcore
++
++// This file adds consumer-side support for the SyncWrite messages of the
++// Database Change Protocol: prepare, commit and abort.
++//
++// Without it, a DCP consumer that negotiates enable_sync_writes silently loses
++// every durable write. Once sync writes are enabled the server stops sending
++// those mutations as CMD_DCPMUTATION and sends CMD_DCPPREPARE (0x60) followed by
++// CMD_DCPCOMMIT (0x62) or CMD_DCPABORT (0x63) instead — opcodes the library did
++// not decode, so they were dropped.
++//
++// The behaviour is exposed through a separate optional interface rather than by
++// extending StreamObserver, so existing implementations keep compiling.
++
++// DcpDurabilityLevel is the durability level requested for a SyncWrite, carried
++// in the final byte of a DCP prepare's extras.
++type DcpDurabilityLevel uint8
++
++// Durability levels, matching the server's encoding.
++const (
++	DcpDurabilityLevelMajority                 DcpDurabilityLevel = 0x01
++	DcpDurabilityLevelMajorityAndPersistActive DcpDurabilityLevel = 0x02
++	DcpDurabilityLevelPersistToMajority        DcpDurabilityLevel = 0x03
++)
++
++// DcpPrepare is a durable write that has been prepared but not yet resolved.
++//
++// A prepare is not visible to ordinary clients: it occupies a sequence number,
++// but reads return the value that existed before it until the matching commit
++// arrives. The interval between prepare and commit is the window in which a
++// failure produces one of Couchbase's documented ambiguous outcomes.
++type DcpPrepare struct {
++	SeqNo           uint64
++	RevNo           uint64
++	Cas             uint64
++	Flags           uint32
++	Expiry          uint32
++	LockTime        uint32
++	Nru             uint8
++	Deleted         bool
++	DurabilityLevel DcpDurabilityLevel
++	CollectionID    uint32
++	VbID            uint16
++	StreamID        uint16
++	Datatype        uint8
++	Key             []byte
++	Value           []byte
++}
++
++// DcpCommit finalises a prepare: the write is durable and becomes visible at
++// CommitSeqNo. PreparedSeqNo identifies which prepare it resolves.
++type DcpCommit struct {
++	PreparedSeqNo uint64
++	CommitSeqNo   uint64
++	CollectionID  uint32
++	VbID          uint16
++	StreamID      uint16
++	Key           []byte
++}
++
++// DcpAbort cancels a prepare that failed to become durable. The consumer must
++// discard the corresponding prepare state.
++type DcpAbort struct {
++	PreparedSeqNo uint64
++	AbortSeqNo    uint64
++	CollectionID  uint32
++	VbID          uint16
++	StreamID      uint16
++	Key           []byte
++}
++
++// StreamObserverSyncWrites is an optional extension to StreamObserver.
++//
++// If a StreamObserver also implements this interface, SyncWrite messages are
++// delivered to it; if it does not, they are ignored exactly as before. That
++// keeps the change additive — no existing StreamObserver implementation needs to
++// be updated.
++type StreamObserverSyncWrites interface {
++	Prepare(prepare DcpPrepare)
++	Commit(commit DcpCommit)
++	Abort(abort DcpAbort)
++}
+diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/dcpagent.go /home/santosh/gocbcore-patched/dcpagent.go
+--- a/dcpagent.go	2026-08-28 04:53:20.124152943 +0000
++++ b/dcpagent.go	2026-08-28 06:01:48.983523341 +0000
+@@ -263,6 +263,7 @@
+ 				useStreamID:                  config.DCPConfig.UseStreamID,
+ 				useChangeStreams:             config.DCPConfig.UseChangeStreams,
+ 				useExpiryOpcode:              config.DCPConfig.UseExpiryOpcode,
++				useSyncWrites:                config.DCPConfig.UseSyncWrites,
+ 				backfillOrderStr:             dcpBackfillOrderStr,
+ 				priorityStr:                  dcpPriorityStr,
+ 				bufferSize:                   dcpBufferSize,
+diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/dcpagent_config.go /home/santosh/gocbcore-patched/dcpagent_config.go
+--- a/dcpagent_config.go	2026-08-28 04:53:20.124152943 +0000
++++ b/dcpagent_config.go	2026-08-28 06:01:49.271519711 +0000
+@@ -43,9 +43,22 @@
+ 
+ // DCPConfig specifies DCP specific configuration options.
+ type DCPConfig struct {
+-	AgentPriority            DcpAgentPriority
+-	UseChangeStreams         bool
+-	UseExpiryOpcode          bool
++	AgentPriority    DcpAgentPriority
++	UseChangeStreams bool
++	UseExpiryOpcode  bool
++
++	// UseSyncWrites enables the enable_sync_writes DCP control.
++	//
++	// The server will not stream SyncWrite prepare, commit or abort messages
++	// unless this is negotiated, and DcpProducer::control uses it to upgrade the
++	// snapshot marker version to V2_0 — which is what populates
++	// MaxVisibleSeqNo and HighCompletedSeqNo on DcpSnapshotMarker. Without it a
++	// consumer silently receives V1 markers whose durability fields decode as
++	// zero.
++	//
++	// Not compatible with UseStreamID: the server rejects enable_sync_writes when
++	// multiple stream requests are in use.
++	UseSyncWrites            bool
+ 	UseStreamID              bool
+ 	UseOSOBackfill           bool
+ 	BackfillOrder            DCPBackfillOrder
+diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/dcpcomponent.go /home/santosh/gocbcore-patched/dcpcomponent.go
+--- a/dcpcomponent.go	2026-08-28 04:53:20.124152943 +0000
++++ b/dcpcomponent.go	2026-08-28 10:32:05.461987338 +0000
+@@ -250,6 +250,79 @@
+ 				}
+ 				evtHandler.ModifyCollection(modification)
+ 			}
++		case memd.CmdDcpPrepare:
++			// Extras are 31 bytes: by_seqno, rev_seqno, flags, expiration,
++			// lock_time, NRU, deleted, durability level.
++			if len(resp.Extras) < 31 {
++				logWarnf("Invalid DCP prepare packet, extras %d bytes", len(resp.Extras))
++				return
++			}
++			syncObs, ok := evtHandler.(StreamObserverSyncWrites)
++			if !ok {
++				return
++			}
++			prepare := DcpPrepare{
++				SeqNo:           binary.BigEndian.Uint64(resp.Extras[0:]),
++				RevNo:           binary.BigEndian.Uint64(resp.Extras[8:]),
++				Flags:           binary.BigEndian.Uint32(resp.Extras[16:]),
++				Expiry:          binary.BigEndian.Uint32(resp.Extras[20:]),
++				LockTime:        binary.BigEndian.Uint32(resp.Extras[24:]),
++				Nru:             resp.Extras[28],
++				Deleted:         resp.Extras[29] != 0,
++				DurabilityLevel: DcpDurabilityLevel(resp.Extras[30]),
++				Cas:             resp.Cas,
++				Datatype:        resp.Datatype,
++				VbID:            resp.Vbucket,
++				CollectionID:    resp.CollectionID,
++				Key:             resp.Key,
++				Value:           resp.Value,
++			}
++			if resp.StreamIDFrame != nil {
++				prepare.StreamID = resp.StreamIDFrame.StreamID
++			}
++			syncObs.Prepare(prepare)
++		case memd.CmdDcpCommit:
++			// Extras are 16 bytes: prepared_seqno, commit_seqno.
++			if len(resp.Extras) < 16 {
++				logWarnf("Invalid DCP commit packet, extras %d bytes", len(resp.Extras))
++				return
++			}
++			syncObs, ok := evtHandler.(StreamObserverSyncWrites)
++			if !ok {
++				return
++			}
++			commit := DcpCommit{
++				PreparedSeqNo: binary.BigEndian.Uint64(resp.Extras[0:]),
++				CommitSeqNo:   binary.BigEndian.Uint64(resp.Extras[8:]),
++				VbID:          resp.Vbucket,
++				CollectionID:  resp.CollectionID,
++				Key:           resp.Key,
++			}
++			if resp.StreamIDFrame != nil {
++				commit.StreamID = resp.StreamIDFrame.StreamID
++			}
++			syncObs.Commit(commit)
++		case memd.CmdDcpAbort:
++			// Extras are 16 bytes: prepared_seqno, abort_seqno.
++			if len(resp.Extras) < 16 {
++				logWarnf("Invalid DCP abort packet, extras %d bytes", len(resp.Extras))
++				return
++			}
++			syncObs, ok := evtHandler.(StreamObserverSyncWrites)
++			if !ok {
++				return
++			}
++			abort := DcpAbort{
++				PreparedSeqNo: binary.BigEndian.Uint64(resp.Extras[0:]),
++				AbortSeqNo:    binary.BigEndian.Uint64(resp.Extras[8:]),
++				VbID:          resp.Vbucket,
++				CollectionID:  resp.CollectionID,
++				Key:           resp.Key,
++			}
++			if resp.StreamIDFrame != nil {
++				abort.StreamID = resp.StreamIDFrame.StreamID
++			}
++			syncObs.Abort(abort)
+ 		case memd.CmdDcpStreamEnd:
+ 			code := memd.StreamEndStatus(binary.BigEndian.Uint32(resp.Extras[0:]))
+ 			end := DcpStreamEnd{
+diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/memd/cidsupporttable.go /home/santosh/gocbcore-patched/memd/cidsupporttable.go
+--- a/memd/cidsupporttable.go	2026-08-28 04:53:20.136337743 +0000
++++ b/memd/cidsupporttable.go	2026-08-28 08:33:02.908331655 +0000
+@@ -35,6 +35,9 @@
+ 	CmdDcpMutation,
+ 	CmdDcpExpiration,
+ 	CmdDcpDeletion,
++	CmdDcpPrepare,
++	CmdDcpCommit,
++	CmdDcpAbort,
+ }
+ 
+ func makeCidSupportedTable() []bool {
+diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/memd/cmdcode.go /home/santosh/gocbcore-patched/memd/cmdcode.go
+--- a/memd/cmdcode.go	2026-08-28 04:53:20.136337743 +0000
++++ b/memd/cmdcode.go	2026-08-28 08:30:51.200638351 +0000
+@@ -47,6 +47,10 @@
+ 	CmdDcpBufferAck               = CmdCode(0x5d)
+ 	CmdDcpControl                 = CmdCode(0x5e)
+ 	CmdDcpEvent                   = CmdCode(0x5f)
++	CmdDcpPrepare                 = CmdCode(0x60)
++	CmdDcpSeqnoAcknowledged       = CmdCode(0x61)
++	CmdDcpCommit                  = CmdCode(0x62)
++	CmdDcpAbort                   = CmdCode(0x63)
+ 	CmdGetReplica                 = CmdCode(0x83)
+ 	CmdSelectBucket               = CmdCode(0x89)
+ 	CmdObserveSeqNo               = CmdCode(0x91)
+@@ -140,6 +144,14 @@
+ 		return "CMD_DCPDELETION"
+ 	case CmdDcpExpiration:
+ 		return "CMD_DCPEXPIRATION"
++	case CmdDcpPrepare:
++		return "CMD_DCPPREPARE"
++	case CmdDcpSeqnoAcknowledged:
++		return "CMD_DCPSEQNOACKNOWLEDGED"
++	case CmdDcpCommit:
++		return "CMD_DCPCOMMIT"
++	case CmdDcpAbort:
++		return "CMD_DCPABORT"
+ 	case CmdDcpFlush:
+ 		return "CMD_DCPFLUSH"
+ 	case CmdDcpSetVbucketState:
+diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/memdclientdialer_component.go /home/santosh/gocbcore-patched/memdclientdialer_component.go
+--- a/memdclientdialer_component.go	2026-08-28 04:53:20.144460942 +0000
++++ b/memdclientdialer_component.go	2026-08-28 06:01:48.983523341 +0000
+@@ -74,6 +74,7 @@
+ 	useStreamID                  bool
+ 	useChangeStreams             bool
+ 	useExpiryOpcode              bool
++	useSyncWrites                bool
+ 	backfillOrderStr             string
+ 	priorityStr                  string
+ 	streamName                   string
+@@ -367,6 +368,15 @@
+ 			return err
+ 		}
+ 	}
++
++	// Must precede max_marker_version: the server may upgrade the marker version
++	// to V2_0 as a side effect of enabling sync writes, and it never downgrades
++	// an explicitly requested V2_2.
++	if mcc.dcpBootstrapProps.useSyncWrites {
++		if err := client.ExecDcpControl("enable_sync_writes", "true", deadline); err != nil {
++			return err
++		}
++	}
+ 
+ 	if mcc.dcpBootstrapProps.maxMarkerVersion == MaxSnapshotMarkerVersionV2_2 {
+ 		if err := client.ExecSetMaxMarkerVersion(2, 2, deadline); err != nil {

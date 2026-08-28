@@ -204,7 +204,9 @@ therefore probes for a subnet with no conflicting on-link route and records the 
 
 **A patched `gocbcore`.** Carried by a `replace` directive, because the stock library cannot
 observe SyncWrites at all. Four additive changes, detailed in
-[finding 001](docs/findings/001-gocbcore-cannot-observe-syncwrites.md) — worth upstreaming.
+[finding 001](docs/findings/001-gocbcore-cannot-observe-syncwrites.md). Packaged for upstream
+submission in [contrib/gocbcore-syncwrites](contrib/gocbcore-syncwrites/) — a clean diff against
+v10.9.3, verified to apply and build against a pristine checkout.
 
 **Two buckets.** `hw-r1` has one replica (majority 2 of 3 — the ordinary case). `hw-r2` has two
 replicas, where majority is *still* 2, so a durable write is acknowledged by a minority of
