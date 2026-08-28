@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/couchbase/gocb/v2"
 
 	"github.com/santoshcheethiralame-dot/highwater/internal/config"
 	"github.com/santoshcheethiralame-dot/highwater/internal/history"
+	"github.com/santoshcheethiralame-dot/highwater/internal/nemesis"
 	"github.com/santoshcheethiralame-dot/highwater/internal/observer"
 	"github.com/santoshcheethiralame-dot/highwater/internal/workload"
 )
@@ -34,6 +37,9 @@ func runCmd(args []string) error {
 		"none | majority | majorityAndPersistActive | persistToMajority")
 	outDir := fs.String("out", "histories", "directory for history files")
 	noTap := fs.Bool("no-tap", false, "skip the DCP tap")
+	faults := fs.String("faults", "", "comma-separated: freeze,kill,stop,partition")
+	hold := fs.Duration("hold", 8*time.Second, "how long each fault is held")
+	every := fs.Duration("every", 12*time.Second, "gap between faults")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -101,7 +107,47 @@ func runCmd(args []string) error {
 		before = tap.Recorder.Stats()
 	}
 
+	// Faults run concurrently with the workload, on their own clock. The
+	// nemesis context is bounded slightly inside the workload duration so the
+	// last fault is recovered while clients are still running — that recovery
+	// window is where rollback and re-replication become observable.
+	var events []nemesis.Event
+	var eventsMu sync.Mutex
+	nemCtx, stopNemesis := context.WithCancel(ctx)
+	defer stopNemesis()
+
+	nemesisDone := make(chan struct{})
+	if *faults != "" {
+		sched, err := buildSchedule(*faults, *seed, cfg, *hold, *every)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("  nemesis: %s every %s, held %s\n", *faults, *every, *hold)
+
+		go func() {
+			defer close(nemesisDone)
+			_ = sched.Run(nemCtx, func(ev nemesis.Event) {
+				eventsMu.Lock()
+				events = append(events, ev)
+				eventsMu.Unlock()
+
+				status := "recovered"
+				if ev.InjectErr != "" {
+					status = "inject failed: " + ev.InjectErr
+				} else if ev.RecoverErr != "" {
+					status = "RECOVERY FAILED: " + ev.RecoverErr
+				}
+				fmt.Printf("    [%s] %s %s — %s\n",
+					ev.InjectedAt.Format("15:04:05"), ev.Fault, ev.Target, status)
+			})
+		}()
+	} else {
+		close(nemesisDone)
+	}
+
 	res, err := workload.Run(ctx, cfg, opts, w)
+	stopNemesis()
+	<-nemesisDone
 	if err != nil {
 		return err
 	}
@@ -143,10 +189,95 @@ func runCmd(args []string) error {
 			fmt.Printf("    oldest pending      vb=%d seqno=%d key=%q age=%s\n",
 				p.VBucket, p.SeqNo, p.Key, time.Since(p.FirstSeen).Round(time.Millisecond))
 		}
+
+		// Persist the protocol side so a run can be analysed without re-running
+		// the cluster — and so an abort can be traced back to what its client saw.
+		protoPath := strings.TrimSuffix(path, ".jsonl") + ".protocol.json"
+		proto := history.Protocol{
+			Seed:              *seed,
+			Prepares:          st.Prepares - before.Prepares,
+			Commits:           st.Commits - before.Commits,
+			Aborts:            st.Aborts - before.Aborts,
+			StillPending:      st.StillPending,
+			OrphanResolutions: st.OrphanResolutions,
+			Rollbacks:         st.Rollbacks,
+		}
+		for _, r := range tap.Recorder.Resolutions() {
+			proto.Resolutions = append(proto.Resolutions, history.Resolution{
+				VBucket:       r.VBucket,
+				PreparedSeqNo: r.SeqNo,
+				CommitSeqNo:   r.CommittedAt,
+				Key:           r.Key,
+				Value:         r.Value,
+				HasValue:      r.HasValue,
+				Level:         uint8(r.Level),
+				Aborted:       r.Aborted,
+				LatencyNanos:  int64(r.Latency),
+			})
+		}
+		eventsMu.Lock()
+		for _, e := range events {
+			proto.Faults = append(proto.Faults, history.FaultEvent{
+				Fault:       e.Fault,
+				Target:      e.Target,
+				InjectedAt:  e.InjectedAt,
+				RecoveredAt: e.RecoveredAt,
+				InjectErr:   e.InjectErr,
+				RecoverErr:  e.RecoverErr,
+			})
+		}
+		eventsMu.Unlock()
+
+		if err := history.WriteProtocol(protoPath, proto); err != nil {
+			return fmt.Errorf("writing protocol record: %w", err)
+		}
+		fmt.Printf("\n  protocol: %s\n", protoPath)
 	}
 
 	fmt.Printf("\n  history: %s\n", path)
 	return nil
+}
+
+// buildSchedule turns a comma-separated fault list into a seeded schedule.
+//
+// Faults deliberately never target the first node. That node publishes the admin
+// UI and is the one cluster.sh talks to, so keeping it up means a wedged run can
+// still be diagnosed. It also keeps a stable vantage point for cbstats.
+func buildSchedule(spec string, seed int64, cfg config.Cluster,
+	hold, every time.Duration) (nemesis.Schedule, error) {
+
+	const network = "hw-net"
+	targets := []string{"hw2", "hw3"}
+
+	var faults []nemesis.Fault
+	for _, name := range strings.Split(spec, ",") {
+		name = strings.TrimSpace(name)
+		for _, node := range targets {
+			switch name {
+			case "freeze":
+				faults = append(faults, nemesis.Freeze{Node: node})
+			case "kill":
+				faults = append(faults, nemesis.Kill{Node: node})
+			case "stop":
+				faults = append(faults, nemesis.Stop{Node: node})
+			case "partition":
+				faults = append(faults, nemesis.Partition{Node: node, Network: network})
+			case "":
+			default:
+				return nemesis.Schedule{}, fmt.Errorf("unknown fault %q", name)
+			}
+		}
+	}
+	if len(faults) == 0 {
+		return nemesis.Schedule{}, fmt.Errorf("no faults selected from %q", spec)
+	}
+
+	return nemesis.Schedule{
+		Faults:   faults,
+		Hold:     hold,
+		Interval: every,
+		Seed:     seed,
+	}, nil
 }
 
 func parseDurability(s string) (gocb.DurabilityLevel, error) {

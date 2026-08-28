@@ -1,6 +1,7 @@
 package observer
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/couchbase/gocbcore/v10"
@@ -22,9 +23,17 @@ import (
 
 // Pending is a prepare that has not yet been committed or aborted.
 type Pending struct {
-	VBucket   uint16
-	SeqNo     uint64
-	Key       string
+	VBucket uint16
+	SeqNo   uint64
+	Key     string
+
+	// Value is the payload the prepare carried, when it parses as the harness
+	// document shape. Every write uses a globally unique value, so this is what
+	// lets an abort be tied to one specific client operation instead of merely
+	// to a key that also saw hundreds of other writes.
+	Value    int64
+	HasValue bool
+
 	Level     gocbcore.DcpDurabilityLevel
 	Deleted   bool
 	FirstSeen time.Time
@@ -50,7 +59,7 @@ func (r *Recorder) Prepare(p gocbcore.DcpPrepare) {
 	if r.pending == nil {
 		r.pending = make(map[pendingKey]Pending)
 	}
-	r.pending[pendingKey{p.VbID, p.SeqNo}] = Pending{
+	pend := Pending{
 		VBucket:   p.VbID,
 		SeqNo:     p.SeqNo,
 		Key:       string(p.Key),
@@ -58,6 +67,17 @@ func (r *Recorder) Prepare(p gocbcore.DcpPrepare) {
 		Deleted:   p.Deleted,
 		FirstSeen: r.now(),
 	}
+	// A prepare for a delete carries no body, and a prepare written by anything
+	// other than this harness will not match the shape. Both are expected.
+	if len(p.Value) > 0 {
+		var d struct {
+			Value *int64 `json:"value"`
+		}
+		if err := json.Unmarshal(p.Value, &d); err == nil && d.Value != nil {
+			pend.Value, pend.HasValue = *d.Value, true
+		}
+	}
+	r.pending[pendingKey{p.VbID, p.SeqNo}] = pend
 }
 
 // Commit records a prepare becoming durable and visible.

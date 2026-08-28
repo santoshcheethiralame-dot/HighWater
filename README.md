@@ -164,9 +164,10 @@ replicas. That asymmetry is its own invariant.
 - [x] **Phase 1** — workload driver; three-outcome recording (ok / fail / **indeterminate**), because
       an ambiguous write treated as failed produces phantom violations
 - [ ] **Phase 2** — full stream resumption: persisted failover logs and all five rollback cases
-- [ ] **Phase 3** — nemesis: `SIGSTOP`/`SIGCONT` freeze, `SIGKILL`, `iptables` REJECT vs DROP,
-      rebalance under load — seeded and replayable
-- [ ] **Phase 4** — invariant checking, Porcupine linearizability, findings, report
+      *(deferred until the nemesis existed to cause a rollback in the first place)*
+- [x] **Phase 3** — nemesis: freeze (cgroup), kill, stop, partition — seeded and always recovered
+- [ ] **Phase 4** — remaining invariants, Porcupine linearizability, findings, report
+      *(first invariant decided: an acknowledged durable write is never aborted)*
 
 ## Related work
 

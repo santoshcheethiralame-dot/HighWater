@@ -15,6 +15,8 @@ import (
 const (
 	bold  = "\033[1m"
 	reset = "\033[0m"
+	red   = "\033[31m"
+	green = "\033[32m"
 )
 
 func main() {
@@ -41,6 +43,9 @@ func dispatch(cmd string, args []string) error {
 
 	case "run":
 		return runCmd(args)
+
+	case "check":
+		return checkCmd(args)
 
 	case "-h", "--help", "help":
 		usage()
