@@ -91,9 +91,10 @@ type Recorder struct {
 	mu    sync.Mutex
 	state map[uint16]*VBState
 
-	pending           map[pendingKey]Pending
-	resolved          []Resolution
-	orphanResolutions int
+	pending            map[pendingKey]Pending
+	resolved           []Resolution
+	orphanResolutions  int
+	rolledBackPrepares int
 
 	// clock is a seam for tests. Latency measured here is consumer-side: the
 	// interval between this process observing a prepare and observing its

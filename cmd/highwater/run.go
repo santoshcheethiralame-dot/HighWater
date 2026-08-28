@@ -40,6 +40,8 @@ func runCmd(args []string) error {
 	faults := fs.String("faults", "", "comma-separated: freeze,kill,stop,partition")
 	hold := fs.Duration("hold", 8*time.Second, "how long each fault is held")
 	every := fs.Duration("every", 12*time.Second, "gap between faults")
+	checkpoint := fs.String("checkpoint", "",
+		"resume the tap from this file, and save the new position back to it")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -93,8 +95,22 @@ func runCmd(args []string) error {
 		}
 		defer tap.Close()
 
-		if err := tap.OpenStreams(tapCtx, 128); err != nil {
+		var resume map[uint16]observer.ResumePoint
+		if *checkpoint != "" {
+			resume, err = observer.LoadCheckpoint(*checkpoint, cfg.Bucket)
+			if err != nil {
+				return fmt.Errorf("loading checkpoint: %w", err)
+			}
+			if resume != nil {
+				fmt.Printf("  resuming from %s (%d vBuckets)\n", *checkpoint, len(resume))
+			}
+		}
+		if err := tap.OpenStreamsFrom(tapCtx, 128, resume); err != nil {
 			return fmt.Errorf("open streams: %w", err)
+		}
+		if n := tap.Recorder.Stats().Rollbacks; n > 0 {
+			fmt.Printf("  %s%d vBuckets rolled back on resume%s (%d prepares discarded)\n",
+				red, n, reset, tap.Recorder.RolledBackPrepares())
 		}
 		// Let the backfill drain so the counts that follow describe this run
 		// rather than the accumulated past.
@@ -194,13 +210,14 @@ func runCmd(args []string) error {
 		// the cluster — and so an abort can be traced back to what its client saw.
 		protoPath := strings.TrimSuffix(path, ".jsonl") + ".protocol.json"
 		proto := history.Protocol{
-			Seed:              *seed,
-			Prepares:          st.Prepares - before.Prepares,
-			Commits:           st.Commits - before.Commits,
-			Aborts:            st.Aborts - before.Aborts,
-			StillPending:      st.StillPending,
-			OrphanResolutions: st.OrphanResolutions,
-			Rollbacks:         st.Rollbacks,
+			Seed:               *seed,
+			Prepares:           st.Prepares - before.Prepares,
+			Commits:            st.Commits - before.Commits,
+			Aborts:             st.Aborts - before.Aborts,
+			StillPending:       st.StillPending,
+			OrphanResolutions:  st.OrphanResolutions,
+			Rollbacks:          st.Rollbacks,
+			RolledBackPrepares: tap.Recorder.RolledBackPrepares(),
 		}
 		for _, r := range tap.Recorder.Resolutions() {
 			proto.Resolutions = append(proto.Resolutions, history.Resolution{
@@ -231,6 +248,16 @@ func runCmd(args []string) error {
 		if err := history.WriteProtocol(protoPath, proto); err != nil {
 			return fmt.Errorf("writing protocol record: %w", err)
 		}
+
+		// Save the resume position last, so a checkpoint only ever exists for a
+		// run whose evidence was written successfully.
+		if *checkpoint != "" {
+			if err := observer.SaveCheckpoint(*checkpoint, cfg.Bucket,
+				tap.Recorder.ResumePoints()); err != nil {
+				return fmt.Errorf("saving checkpoint: %w", err)
+			}
+			fmt.Printf("  checkpoint: %s\n", *checkpoint)
+		}
 		fmt.Printf("\n  protocol: %s\n", protoPath)
 	}
 
@@ -247,12 +274,27 @@ func buildSchedule(spec string, seed int64, cfg config.Cluster,
 	hold, every time.Duration) (nemesis.Schedule, error) {
 
 	const network = "hw-net"
-	targets := []string{"hw2", "hw3"}
+
+	// Node names map positionally onto the configured addresses: hw1 is
+	// cfg.Nodes[0] and so on. Partition needs the address to restore it exactly.
+	type target struct{ name, ip string }
+	var targets []target
+	for i, name := range []string{"hw1", "hw2", "hw3"} {
+		if i == 0 {
+			continue // never fault the node holding the admin UI
+		}
+		ip := ""
+		if i < len(cfg.Nodes) {
+			ip = cfg.Nodes[i]
+		}
+		targets = append(targets, target{name, ip})
+	}
 
 	var faults []nemesis.Fault
 	for _, name := range strings.Split(spec, ",") {
 		name = strings.TrimSpace(name)
-		for _, node := range targets {
+		for _, t := range targets {
+			node := t.name
 			switch name {
 			case "freeze":
 				faults = append(faults, nemesis.Freeze{Node: node})
@@ -261,7 +303,13 @@ func buildSchedule(spec string, seed int64, cfg config.Cluster,
 			case "stop":
 				faults = append(faults, nemesis.Stop{Node: node})
 			case "partition":
-				faults = append(faults, nemesis.Partition{Node: node, Network: network})
+				if t.ip == "" {
+					return nemesis.Schedule{}, fmt.Errorf(
+						"partition needs a configured address for %s", node)
+				}
+				faults = append(faults, nemesis.Partition{
+					Node: node, Network: network, IP: t.ip,
+				})
 			case "":
 			default:
 				return nemesis.Schedule{}, fmt.Errorf("unknown fault %q", name)

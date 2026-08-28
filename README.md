@@ -213,8 +213,8 @@ replicas. That asymmetry is its own invariant.
 - [x] **Phase 0** — environment, cluster provisioning, DCP tap, SyncWrite decoding, `doctor`
 - [x] **Phase 1** — workload driver; three-outcome recording (ok / fail / **indeterminate**), because
       an ambiguous write treated as failed produces phantom violations
-- [ ] **Phase 2** — full stream resumption: persisted failover logs and all five rollback cases
-      *(deferred until the nemesis existed to cause a rollback in the first place)*
+- [x] **Phase 2** — stream resumption: persisted vBucket UUIDs, snapshot boundaries, rollback
+      handling — verified against a real failover ([finding 002](docs/findings/002-failover-branches-most-vbuckets.md))
 - [x] **Phase 3** — nemesis: freeze (cgroup), kill, stop, partition — seeded and always recovered
 - [ ] **Phase 4** — remaining invariants, Porcupine linearizability, findings, report
       *(first invariant decided: an acknowledged durable write is never aborted)*

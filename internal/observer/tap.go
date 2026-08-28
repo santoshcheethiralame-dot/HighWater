@@ -2,7 +2,6 @@ package observer
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -84,55 +83,14 @@ func Open(ctx context.Context, cfg config.Cluster, streamName string) (*Tap, err
 	return &Tap{agent: agent, Recorder: NewRecorder()}, nil
 }
 
-// OpenStreams opens a stream on every vBucket from seqno 0 to the end of time.
+// OpenStreams opens a stream on every vBucket from the beginning of history.
 //
-// Passing vbUUID 0 tells the server "no history preference", so this first
-// connect cannot be rolled back. Resuming from a persisted position — which is
-// where the five rollback cases actually bite — is Phase 2 work.
+// Equivalent to OpenStreamsFrom with no checkpoint: a zero vBucket UUID means
+// "no history preference", which the server always accepts and never rolls back.
+// Resuming from a persisted position - where the five rollback cases actually
+// bite - is OpenStreamsFrom.
 func (t *Tap) OpenStreams(ctx context.Context, numVBuckets int) error {
-	const endOfTime = gocbcore.SeqNo(0xFFFFFFFFFFFFFFFF)
-
-	for vb := 0; vb < numVBuckets; vb++ {
-		vbID := uint16(vb)
-		done := make(chan error, 1)
-
-		_, err := t.agent.OpenStream(
-			vbID,
-			memd.DcpStreamAddFlagActiveOnly,
-			0,         // vbUUID: 0 == any history branch
-			0,         // startSeqNo
-			endOfTime, // endSeqNo
-			0,         // snapStartSeqNo
-			0,         // snapEndSeqNo
-			t.Recorder,
-			gocbcore.OpenStreamOptions{},
-			func(entries []gocbcore.FailoverEntry, err error) {
-				if err == nil && len(entries) > 0 {
-					// The last entry is the current history branch.
-					t.Recorder.SetVBUUID(vbID, uint64(entries[len(entries)-1].VbUUID))
-				}
-				done <- err
-			},
-		)
-		if err != nil {
-			return fmt.Errorf("vb %d: open stream: %w", vbID, err)
-		}
-
-		select {
-		case err := <-done:
-			if err != nil {
-				var rb *gocbcore.DCPRollbackError
-				if errors.As(err, &rb) {
-					t.Recorder.NoteRollback(vbID)
-					continue
-				}
-				return fmt.Errorf("vb %d: stream request: %w", vbID, err)
-			}
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return nil
+	return t.OpenStreamsFrom(ctx, numVBuckets, nil)
 }
 
 func (t *Tap) Close() error { return t.agent.Close() }

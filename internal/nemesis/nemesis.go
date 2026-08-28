@@ -110,6 +110,12 @@ func (k Kill) Recover(ctx context.Context) error {
 type Partition struct {
 	Node    string
 	Network string
+
+	// IP must be the node's original address. Reconnecting without it makes
+	// Docker allocate a fresh one, and the cluster map still advertises the old
+	// address — so the node would come back unreachable and stay that way. The
+	// fault has to be reversible in the exact sense, not just approximately.
+	IP string
 }
 
 func (p Partition) Name() string   { return "partition" }
@@ -120,7 +126,10 @@ func (p Partition) Inject(ctx context.Context) error {
 }
 
 func (p Partition) Recover(ctx context.Context) error {
-	return docker(ctx, "network", "connect", p.Network, p.Node)
+	if p.IP == "" {
+		return fmt.Errorf("partition recovery for %s has no IP to restore", p.Node)
+	}
+	return docker(ctx, "network", "connect", "--ip", p.IP, p.Network, p.Node)
 }
 
 // --- stop ------------------------------------------------------------------

@@ -46,12 +46,13 @@ type Protocol struct {
 	Resolutions []Resolution `json:"resolutions"`
 	Faults      []FaultEvent `json:"faults"`
 
-	Prepares          int `json:"prepares"`
-	Commits           int `json:"commits"`
-	Aborts            int `json:"aborts"`
-	StillPending      int `json:"still_pending"`
-	OrphanResolutions int `json:"orphan_resolutions"`
-	Rollbacks         int `json:"rollbacks"`
+	Prepares           int `json:"prepares"`
+	Commits            int `json:"commits"`
+	Aborts             int `json:"aborts"`
+	StillPending       int `json:"still_pending"`
+	OrphanResolutions  int `json:"orphan_resolutions"`
+	Rollbacks          int `json:"rollbacks"`
+	RolledBackPrepares int `json:"rolled_back_prepares"`
 }
 
 // WriteProtocol saves the protocol record beside the history.
