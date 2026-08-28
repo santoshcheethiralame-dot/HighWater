@@ -3,33 +3,33 @@
 #
 #   ./cluster.sh up       create network + nodes, init cluster, rebalance, create buckets
 #   ./cluster.sh down     stop and remove everything (data included)
-#   ./cluster.sh status   cluster + bucket + vBucket summary
-#   ./cluster.sh hosts    print the /etc/hosts lines the Go harness needs
+#   ./cluster.sh status   cluster + bucket summary
+#   ./cluster.sh env      print the generated .highwater.env
 #   ./cluster.sh logs N   tail node N's memcached.log
 #
-# Why static IPs: Couchbase's cluster map hands clients the nodes' own hostnames.
-# A DCP client must connect to every node directly, so those names have to resolve
-# from wherever the harness runs. Static IPs + /etc/hosts makes that stable forever.
+# Subnet selection is dynamic on purpose. WSL2 puts its own eth0 on a 172.x /20
+# that varies per machine, and a Docker network overlapping it is silently
+# unroutable: the more-specific host route wins, so packets for the containers
+# leave via eth0 and never reach the bridge. This script probes for a subnet the
+# host has no on-link route to, then records the resulting node addresses in
+# .highwater.env so the Go harness and the cluster map always agree.
 
 set -euo pipefail
 
 VERSION="${CB_VERSION:-8.0.2}"
 IMAGE="couchbase/server:${VERSION}"
 NET="hw-net"
-SUBNET="172.28.0.0/16"
 USER_NAME="${CB_USER:-Administrator}"
 PASSWORD="${CB_PASS:-highwater}"
+ENV_FILE=".highwater.env"
 
-# Per-node service quota (MiB). Data service only — no index/query/search,
-# which keeps startup fast and memory low.
+# Per-node service quota (MiB). Data service only.
 RAM_QUOTA=512
-
-# Buckets: Magma at 128 vBuckets needs only 100 MiB/node.
-# Couchstore would force 1024 vBuckets on Linux — 8x the DCP streams.
+# Magma at 128 vBuckets needs only 100 MiB/node; the 1 GiB floor applies at 1024.
 BUCKET_QUOTA=256
 
 NODES=(hw1 hw2 hw3)
-IPS=(172.28.0.11 172.28.0.12 172.28.0.13)
+CANDIDATE_PREFIXES=(10.88.0 10.89.0 10.90.0 10.91.0 192.168.88 192.168.89)
 
 BOLD=$'\033[1m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; RED=$'\033[31m'; RESET=$'\033[0m'
 step() { echo; echo "${BOLD}==> $*${RESET}"; }
@@ -39,35 +39,99 @@ die()  { echo "${RED}error:${RESET} $*" >&2; exit 1; }
 
 cli() { docker exec "$1" couchbase-cli "${@:2}"; }
 
+# on_link reports whether the host already has a directly-attached route to addr.
+# "ip route get" prints "via <gw>" when the address is reached through a gateway
+# (nothing local claims it) and a bare "dev X src Y" when it is on-link.
+on_link() {
+  local out
+  out=$(ip route get "$1" 2>/dev/null || true)
+  [ -n "$out" ] && ! grep -q " via " <<<"$out"
+}
+
+docker_subnets() {
+  docker network ls --format '{{.Name}}' | while read -r n; do
+    docker network inspect "$n" --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}' 2>/dev/null
+  done
+}
+
+pick_prefix() {
+  local p
+  for p in "${CANDIDATE_PREFIXES[@]}"; do
+    on_link "${p}.11" && continue
+    docker_subnets | grep -q "${p}\.0/24" && continue
+    echo "$p"; return 0
+  done
+  return 1
+}
+
+# resolve_prefix returns the prefix already in use by $NET, or picks a fresh one.
+resolve_prefix() {
+  local existing
+  existing=$(docker network inspect "$NET" \
+    --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null || true)
+  if [ -n "$existing" ]; then
+    echo "${existing%.0/24}"
+    return 0
+  fi
+  pick_prefix || die "no free subnet among: ${CANDIDATE_PREFIXES[*]}"
+}
+
+# wait_for_node polls until the node's REST port answers at all.
+#
+# It deliberately does NOT use "curl -f". An uninitialized node returns 200 on
+# /pools, but once the cluster is initialized the same endpoint requires auth and
+# returns 401 — which -f treats as failure. Probing with -f therefore works on a
+# first boot and hangs forever on every restart afterwards. Any HTTP status means
+# the server is listening, which is the property being waited on.
 wait_for_node() {
-  local name=$1 tries=0
+  local name=$1 tries=0 code
   printf "  waiting for %s " "$name"
-  until docker exec "$name" curl -sf -o /dev/null http://127.0.0.1:8091/pools 2>/dev/null; do
-    tries=$((tries+1)); [ "$tries" -gt 120 ] && { echo; die "$name never came up"; }
+  while true; do
+    # curl already prints 000 on connection failure. Appending another via
+    # "|| echo 000" would concatenate to "000000", which compares unequal to
+    # "000" and breaks the loop on the first attempt — assign on failure instead.
+    code=$(docker exec "$name" curl -s -o /dev/null -w '%{http_code}' \
+             --max-time 3 http://127.0.0.1:8091/pools 2>/dev/null) || code=000
+    [ -n "$code" ] && [ "$code" != "000" ] && break
+    tries=$((tries + 1)); [ "$tries" -gt 150 ] && { echo; die "$name never came up"; }
     printf "."; sleep 2
   done
-  echo " up"
+  echo " up (HTTP ${code})"
 }
 
 wait_for_healthy() {
-  local tries=0
+  local tries=0 out
   printf "  waiting for all nodes healthy "
   while true; do
-    local out
     out=$(docker exec hw1 curl -sf -u "${USER_NAME}:${PASSWORD}" \
           http://127.0.0.1:8091/pools/default 2>/dev/null || true)
-    if echo "$out" | grep -q '"status":"healthy"' \
-       && [ "$(echo "$out" | grep -o '"status":"healthy"' | wc -l)" -ge "${#NODES[@]}" ]; then
+    if [ "$(grep -o '"status":"healthy"' <<<"$out" | wc -l)" -ge "${#NODES[@]}" ]; then
       echo " ok"; return 0
     fi
-    tries=$((tries+1)); [ "$tries" -gt 90 ] && { echo; die "nodes did not become healthy"; }
+    tries=$((tries + 1)); [ "$tries" -gt 90 ] && { echo; die "nodes did not become healthy"; }
     printf "."; sleep 2
   done
 }
 
+write_env() {
+  local prefix=$1 list="" i
+  for i in "${!NODES[@]}"; do
+    list+="${prefix}.$((11 + i))"
+    [ "$i" -lt $((${#NODES[@]} - 1)) ] && list+=","
+  done
+  cat > "$ENV_FILE" <<EOF
+# Generated by cluster.sh — the addresses the cluster map actually reports.
+HW_NODES=${list}
+HW_USER=${USER_NAME}
+HW_PASS=${PASSWORD}
+HW_BUCKET=hw-r1
+EOF
+  ok "wrote ${ENV_FILE} (HW_NODES=${list})"
+}
+
 cmd_up() {
-  command -v docker >/dev/null || die "docker not found — run setup-wsl.sh first"
-  docker info >/dev/null 2>&1 || die "cannot talk to the docker daemon (new shell needed for the docker group?)"
+  command -v docker >/dev/null || die "docker not found — run scripts/setup-wsl.sh first"
+  docker info >/dev/null 2>&1 || die "cannot reach the docker daemon (new shell needed for the docker group?)"
 
   step "Image ${IMAGE}"
   if docker image inspect "$IMAGE" >/dev/null 2>&1; then
@@ -77,29 +141,33 @@ cmd_up() {
     docker pull "$IMAGE"
   fi
 
-  step "Network ${NET} (${SUBNET})"
+  local prefix subnet i n ip
+  prefix=$(resolve_prefix)
+  subnet="${prefix}.0/24"
+
+  step "Network ${NET} (${subnet})"
   if docker network inspect "$NET" >/dev/null 2>&1; then
     ok "exists"
   else
-    docker network create --subnet "$SUBNET" "$NET" >/dev/null
-    ok "created"
+    docker network create --subnet "$subnet" "$NET" >/dev/null
+    ok "created — host has no conflicting on-link route"
   fi
 
   step "Starting ${#NODES[@]} nodes"
   for i in "${!NODES[@]}"; do
-    local n=${NODES[$i]} ip=${IPS[$i]}
+    n=${NODES[$i]}; ip="${prefix}.$((11 + i))"
     if docker ps -a --format '{{.Names}}' | grep -qx "$n"; then
       docker start "$n" >/dev/null; ok "$n restarted ($ip)"
     else
-      # Only node 1 publishes to the host, for the admin UI. The harness reaches
-      # every node directly over the bridge, which is why /etc/hosts matters.
-      local pub=()
-      [ "$i" -eq 0 ] && pub=(-p 8091:8091)
-      docker run -d --name "$n" --hostname "$n" \
-        --network "$NET" --ip "$ip" \
-        --restart no \
-        "${pub[@]}" \
-        "$IMAGE" >/dev/null
+      if [ "$i" -eq 0 ]; then
+        docker run -d --name "$n" --hostname "$n" \
+          --network "$NET" --ip "$ip" --restart unless-stopped \
+          -p 8091:8091 "$IMAGE" >/dev/null
+      else
+        docker run -d --name "$n" --hostname "$n" \
+          --network "$NET" --ip "$ip" --restart unless-stopped \
+          "$IMAGE" >/dev/null
+      fi
       ok "$n started ($ip)"
     fi
   done
@@ -111,12 +179,9 @@ cmd_up() {
        http://127.0.0.1:8091/pools/default >/dev/null 2>&1; then
     ok "already initialized"
   else
-    cli hw1 cluster-init \
-      -c 127.0.0.1 \
-      --cluster-username "$USER_NAME" \
-      --cluster-password "$PASSWORD" \
-      --services data \
-      --cluster-ramsize "$RAM_QUOTA" >/dev/null
+    cli hw1 cluster-init -c 127.0.0.1 \
+      --cluster-username "$USER_NAME" --cluster-password "$PASSWORD" \
+      --services data --cluster-ramsize "$RAM_QUOTA" >/dev/null
     ok "cluster-init (data service, ${RAM_QUOTA} MiB/node)"
   fi
 
@@ -128,19 +193,16 @@ cmd_up() {
     ok "all ${#NODES[@]} nodes already members"
   else
     for i in 1 2; do
-      local n=${NODES[$i]} ip=${IPS[$i]}
-      if cli hw1 server-add \
-           -c 127.0.0.1 -u "$USER_NAME" -p "$PASSWORD" \
+      n=${NODES[$i]}; ip="${prefix}.$((11 + i))"
+      if cli hw1 server-add -c 127.0.0.1 -u "$USER_NAME" -p "$PASSWORD" \
            --server-add "$ip" \
-           --server-add-username "$USER_NAME" \
-           --server-add-password "$PASSWORD" \
+           --server-add-username "$USER_NAME" --server-add-password "$PASSWORD" \
            --services data >/dev/null 2>&1; then
-        ok "$n added"
+        ok "$n added ($ip)"
       else
         warn "$n add skipped (likely already a member)"
       fi
     done
-
     step "Rebalancing"
     cli hw1 rebalance -c 127.0.0.1 -u "$USER_NAME" -p "$PASSWORD" --no-progress-bar >/dev/null
     ok "rebalance complete"
@@ -152,10 +214,13 @@ cmd_up() {
   make_bucket hw-r1 1 "majority = 2 of 3 — the ordinary case"
   make_bucket hw-r2 2 "majority is STILL 2 — invariant I10"
 
+  step "Recording connection settings"
+  write_env "$prefix"
+
   step "Cluster is up"
   cmd_status
   echo
-  cmd_hosts
+  echo "  Admin UI: http://localhost:8091   (${USER_NAME} / ${PASSWORD})"
 }
 
 make_bucket() {
@@ -165,23 +230,14 @@ make_bucket() {
     ok "${name} exists"
     return
   fi
-  # --num-vbuckets is 8.0+; fall back silently on older servers where Magma
-  # already defaults to 128.
-  if ! cli hw1 bucket-create \
-        -c 127.0.0.1 -u "$USER_NAME" -p "$PASSWORD" \
-        --bucket "$name" --bucket-type couchbase \
-        --storage-backend magma \
-        --bucket-ramsize "$BUCKET_QUOTA" \
-        --bucket-replica "$replicas" \
-        --num-vbuckets 128 \
-        --wait >/dev/null 2>&1; then
-    cli hw1 bucket-create \
-      -c 127.0.0.1 -u "$USER_NAME" -p "$PASSWORD" \
-      --bucket "$name" --bucket-type couchbase \
-      --storage-backend magma \
-      --bucket-ramsize "$BUCKET_QUOTA" \
-      --bucket-replica "$replicas" \
-      --wait >/dev/null
+  # --num-vbuckets is 8.0+; on older servers Magma already defaults to 128.
+  if ! cli hw1 bucket-create -c 127.0.0.1 -u "$USER_NAME" -p "$PASSWORD" \
+        --bucket "$name" --bucket-type couchbase --storage-backend magma \
+        --bucket-ramsize "$BUCKET_QUOTA" --bucket-replica "$replicas" \
+        --num-vbuckets 128 --wait > /dev/null 2>&1; then
+    cli hw1 bucket-create -c 127.0.0.1 -u "$USER_NAME" -p "$PASSWORD" \
+      --bucket "$name" --bucket-type couchbase --storage-backend magma \
+      --bucket-ramsize "$BUCKET_QUOTA" --bucket-replica "$replicas" --wait > /dev/null
   fi
   ok "${name}  replicas=${replicas}  — ${note}"
 }
@@ -192,17 +248,16 @@ cmd_status() {
   | python3 -c '
 import json,sys
 d=json.load(sys.stdin)
-print("  cluster : %s" % d.get("clusterName") or "(unnamed)")
 for n in d["nodes"]:
-    print("  node    : %-22s %-9s services=%s  mem=%d/%d MiB"
-          % (n["hostname"], n["status"], ",".join(n["services"]),
-             n["memoryTotal"]//1048576 - n["memoryFree"]//1048576,
-             n["memoryTotal"]//1048576))
-b=d.get("storageTotals",{}).get("ram",{})
-if b: print("  quota   : %d MiB used of %d MiB" % (b.get("usedByData",0)//1048576, b.get("quotaTotal",0)//1048576))
+    print("  node    : %-22s %-9s %-8s services=%s"
+          % (n["hostname"], n["status"], n.get("clusterMembership",""), ",".join(n["services"])))
+r=d.get("storageTotals",{}).get("ram",{})
+if r: print("  quota   : %d MiB used of %d MiB" % (r.get("usedByData",0)//1048576, r.get("quotaTotal",0)//1048576))
+print("  balanced:", d.get("balanced"))
 ' 2>/dev/null || warn "cluster not initialized yet"
 
   echo
+  local b
   for b in hw-r1 hw-r2; do
     docker exec hw1 curl -sf -u "${USER_NAME}:${PASSWORD}" \
       "http://127.0.0.1:8091/pools/default/buckets/${b}" 2>/dev/null \
@@ -210,47 +265,37 @@ if b: print("  quota   : %d MiB used of %d MiB" % (b.get("usedByData",0)//104857
 import json,sys
 try: d=json.load(sys.stdin)
 except Exception: sys.exit(0)
-print("  bucket  : %-8s replicas=%d  vbuckets=%d  backend=%s  quota=%d MiB"
-      % (d["name"], d["replicaNumber"],
-         len(d.get("vBucketServerMap",{}).get("vBucketMap",[])) or 0,
-         d.get("storageBackend","?"),
-         d["quota"]["ram"]//1048576//max(1,len(d["nodes"]))))
+vb=len(d.get("vBucketServerMap",{}).get("vBucketMap",[]))
+print("  bucket  : %-8s replicas=%d  vbuckets=%d  backend=%s"
+      % (d["name"], d["replicaNumber"], vb, d.get("storageBackend","?")))
 ' 2>/dev/null || true
   done
 }
 
-cmd_hosts() {
-  echo "${BOLD}Add these to /etc/hosts so the harness can reach every node:${RESET}"
-  echo
-  for i in "${!NODES[@]}"; do echo "    ${IPS[$i]}  ${NODES[$i]}"; done
-  echo
-  echo "  one-liner:"
-  echo -n "    sudo tee -a /etc/hosts >/dev/null <<'EOF'"
-  echo
-  for i in "${!NODES[@]}"; do echo "${IPS[$i]}  ${NODES[$i]}"; done
-  echo "EOF"
-  echo
-  echo "  Admin UI: http://localhost:8091   (${USER_NAME} / ${PASSWORD})"
+cmd_env() {
+  [ -f "$ENV_FILE" ] || die "no ${ENV_FILE} — run ./cluster.sh up"
+  cat "$ENV_FILE"
 }
 
 cmd_down() {
   step "Removing cluster"
+  local n
   for n in "${NODES[@]}"; do
-    docker rm -f "$n" >/dev/null 2>&1 && ok "$n removed" || true
+    docker rm -f "$n" > /dev/null 2>&1 && ok "$n removed" || true
   done
-  docker network rm "$NET" >/dev/null 2>&1 && ok "network removed" || true
+  docker network rm "$NET" > /dev/null 2>&1 && ok "network removed" || true
+  rm -f "$ENV_FILE" && ok "${ENV_FILE} removed" || true
 }
 
 cmd_logs() {
-  local n="hw${1:-1}"
-  docker exec "$n" tail -f /opt/couchbase/var/lib/couchbase/logs/memcached.log
+  docker exec "hw${1:-1}" tail -f /opt/couchbase/var/lib/couchbase/logs/memcached.log
 }
 
 case "${1:-}" in
   up)     cmd_up ;;
   down)   cmd_down ;;
   status) cmd_status ;;
-  hosts)  cmd_hosts ;;
+  env)    cmd_env ;;
   logs)   cmd_logs "${2:-1}" ;;
-  *)      sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *)      sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
 esac

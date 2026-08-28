@@ -52,11 +52,17 @@ type VBState struct {
 }
 
 // Stats is an aggregate snapshot across every vBucket being observed.
+//
+// MaxMVS is diagnostic as much as informational: MaxVisibleSeqNo is present in
+// every V2 snapshot marker, so a run where MaxMVS stays zero while mutations
+// flow means the producer is still sending V1 markers and no durability
+// counters exist to read, rather than the counters existing and not advancing.
 type Stats struct {
 	VBuckets  int
 	Streams   int
 	Mutations int
 	Deletions int
+	MaxMVS    uint64
 	Snapshots int
 	Rollbacks int
 	MaxHPS    uint64
@@ -113,6 +119,9 @@ func (r *Recorder) Stats() Stats {
 		}
 		if s.HighCompletedSeqNo > st.MaxHCS {
 			st.MaxHCS = s.HighCompletedSeqNo
+		}
+		if s.MaxVisibleSeqNo > st.MaxMVS {
+			st.MaxMVS = s.MaxVisibleSeqNo
 		}
 	}
 	return st

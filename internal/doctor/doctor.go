@@ -5,7 +5,7 @@ package doctor
 import (
 	"context"
 	"fmt"
-	"net"
+	"net/http"
 	"runtime"
 	"time"
 
@@ -33,7 +33,7 @@ type check struct {
 func Run(ctx context.Context, cfg config.Cluster) bool {
 	checks := []check{
 		{"go toolchain", checkGo},
-		{"node names resolve", checkDNS},
+		{"every node reachable", checkNodesReachable},
 		{"cluster healthy", checkCluster},
 		{"buckets configured", checkBuckets},
 		{"durable write (majority)", checkDurableWrite},
@@ -67,20 +67,29 @@ func checkGo(context.Context, config.Cluster) (string, error) {
 	return runtime.Version() + " " + runtime.GOOS + "/" + runtime.GOARCH, nil
 }
 
-// checkDNS matters more than it looks: Couchbase's cluster map hands clients the
-// nodes' own hostnames, and a DCP client connects to every node directly. If
-// these do not resolve, streams fail in confusing ways.
-func checkDNS(ctx context.Context, cfg config.Cluster) (string, error) {
-	var r net.Resolver
-	out := ""
-	for _, n := range cfg.Nodes {
-		addrs, err := r.LookupHost(ctx, n)
+// checkNodesReachable matters more than it looks. A DCP client opens a stream
+// per vBucket against whichever node currently hosts that vBucket's active copy,
+// so it must reach *every* node directly — not just whichever one answered the
+// initial bootstrap. A cluster where only the seed node is reachable will
+// bootstrap fine and then fail on roughly two thirds of its streams.
+func checkNodesReachable(ctx context.Context, cfg config.Cluster) (string, error) {
+	client := &http.Client{Timeout: 5 * time.Second}
+	for i, n := range cfg.Nodes {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.RESTAddr(i)+"/pools", nil)
 		if err != nil {
-			return "", fmt.Errorf("%s does not resolve (add it to /etc/hosts — see ./cluster.sh hosts)", n)
+			return "", err
 		}
-		out += fmt.Sprintf("%s=%s ", n, addrs[0])
+		req.SetBasicAuth(cfg.Username, cfg.Password)
+		resp, err := client.Do(req)
+		if err != nil {
+			return "", fmt.Errorf("%s unreachable: %w", n, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return "", fmt.Errorf("%s returned %s", n, resp.Status)
+		}
 	}
-	return out, nil
+	return fmt.Sprintf("%d/%d nodes answered", len(cfg.Nodes), len(cfg.Nodes)), nil
 }
 
 func checkCluster(ctx context.Context, cfg config.Cluster) (string, error) {
@@ -171,16 +180,7 @@ func checkDCP(ctx context.Context, cfg config.Cluster) (string, error) {
 	stamp := time.Now().UnixNano()
 	key := func(i int) string { return fmt.Sprintf("highwater::dcp::%d::%d", stamp, i) }
 
-	for i := 0; i < n; i++ {
-		if _, err := col.Upsert(key(i), map[string]any{"i": i}, &gocb.UpsertOptions{
-			DurabilityLevel: gocb.DurabilityLevelMajority,
-			Timeout:         10 * time.Second,
-		}); err != nil {
-			return "", fmt.Errorf("seed write %d: %w", i, err)
-		}
-	}
-
-	tapCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	tapCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
 	tap, err := observer.Open(tapCtx, cfg, fmt.Sprintf("highwater-doctor-%d", stamp))
@@ -193,12 +193,37 @@ func checkDCP(ctx context.Context, cfg config.Cluster) (string, error) {
 		return "", err
 	}
 
-	// Give the producer time to backfill and emit snapshot markers.
-	deadline := time.Now().Add(15 * time.Second)
+	// Order matters. Streaming from seqno 0 makes the producer serve a disk
+	// backfill of history whose SyncWrites completed long ago — the durability
+	// counters in those markers describe a settled past, not a live protocol.
+	// Let the backfill drain first, then write, so what follows is observed in
+	// memory as prepare and commit actually happen.
+	settle := time.Now().Add(5 * time.Second)
+	var last int
+	for time.Now().Before(settle) {
+		time.Sleep(500 * time.Millisecond)
+		cur := tap.Recorder.Stats().Mutations
+		if cur == last {
+			break
+		}
+		last = cur
+	}
+	before := tap.Recorder.Stats()
+
+	for i := 0; i < n; i++ {
+		if _, err := col.Upsert(key(i), map[string]any{"i": i}, &gocb.UpsertOptions{
+			DurabilityLevel: gocb.DurabilityLevelMajority,
+			Timeout:         10 * time.Second,
+		}); err != nil {
+			return "", fmt.Errorf("write %d: %w", i, err)
+		}
+	}
+
+	deadline := time.Now().Add(20 * time.Second)
 	var st observer.Stats
 	for time.Now().Before(deadline) {
 		st = tap.Recorder.Stats()
-		if st.Mutations >= n && st.Snapshots > 0 && st.MaxHCS > 0 {
+		if st.Mutations-before.Mutations >= n && st.MaxHCS > 0 {
 			break
 		}
 		time.Sleep(250 * time.Millisecond)
@@ -208,15 +233,24 @@ func checkDCP(ctx context.Context, cfg config.Cluster) (string, error) {
 		_, _ = col.Remove(key(i), nil)
 	}
 
+	// Deliberately not asserting on live Mutation callbacks. With sync writes
+	// negotiated, a durable write is streamed as prepare then commit — opcodes
+	// gocbcore does not decode — so the mutation count is the wrong signal. What
+	// matters is whether the marker carries the durability counters at all.
+
 	switch {
 	case st.Snapshots == 0:
 		return "", fmt.Errorf("no snapshot markers received")
-	case st.Mutations < n:
-		return "", fmt.Errorf("saw %d mutations, expected at least %d", st.Mutations, n)
+	case st.MaxMVS == 0:
+		// MaxVisibleSeqNo appears in every V2 marker, so its absence means the
+		// producer is still sending V1 and there are no counters to read.
+		return "", fmt.Errorf("markers carry no V2 fields (MVS=0) after %d snapshots — still receiving V1",
+			st.Snapshots)
 	case st.MaxHCS == 0:
-		return "", fmt.Errorf("HighCompletedSeqNo never advanced — durability counters not visible")
+		return "", fmt.Errorf("V2 markers present (MVS=%d) but HighCompletedSeqNo never advanced",
+			st.MaxMVS)
 	}
 
-	return fmt.Sprintf("%d snapshots, %d mutations, maxHPS=%d maxHCS=%d, %d rollbacks",
-		st.Snapshots, st.Mutations, st.MaxHPS, st.MaxHCS, st.Rollbacks), nil
+	return fmt.Sprintf("%d live mutations, %d snapshots, maxMVS=%d maxHPS=%d maxHCS=%d, %d rollbacks",
+		st.Mutations-before.Mutations, st.Snapshots, st.MaxMVS, st.MaxHPS, st.MaxHCS, st.Rollbacks), nil
 }
