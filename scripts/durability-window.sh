@@ -30,7 +30,25 @@ queue() {
     | awk '/^ ep_queue_size/ {print $2; exit}'
 }
 
+wait_healthy() {
+  for _ in $(seq 1 80); do
+    n=$(docker exec hw1 curl -sf -u "${USER_NAME}:${PASSWORD}" \
+        http://127.0.0.1:8091/pools/default 2>/dev/null \
+        | grep -o '"status":"healthy"' | wc -l)
+    [ "$n" -ge 3 ] && return 0
+    sleep 3
+  done
+  return 1
+}
+
 echo "=== ${LEVEL} (seed ${SEED}, bucket ${BUCKET}) ==="
+
+# A previous experiment may have left nodes restarting. Driving load against a
+# warming cluster produces an empty run that looks like a passing one.
+if ! wait_healthy; then
+  echo "  cluster never became healthy — aborting rather than reporting an empty run"
+  exit 1
+fi
 
 HW_BUCKET="$BUCKET" ./bin/highwater run \
   -seed "$SEED" -duration 40s -workers 16 -keys 200 \
@@ -66,13 +84,13 @@ echo "  peak disk queue observed: ${peak}"
 
 echo "  restarting nodes"
 docker start hw2 hw3 > /dev/null 2>&1 || true
-for _ in $(seq 1 80); do
-  n=$(docker exec hw1 curl -sf -u "${USER_NAME}:${PASSWORD}" \
-      http://127.0.0.1:8091/pools/default 2>/dev/null \
-      | grep -o '"status":"healthy"' | wc -l)
-  [ "$n" -ge 3 ] && break
-  sleep 3
-done
+wait_healthy || echo "  warning: cluster did not fully recover"
 
 echo
-HW_BUCKET="$BUCKET" ./bin/highwater audit -seed "$SEED" 2>&1 | tail -12
+# -record appends the read-back into the history. Those reads really happened,
+# after the fault, and without them the linearizability checker cannot see loss
+# that only became observable once the workload had already stopped.
+HW_BUCKET="$BUCKET" ./bin/highwater audit -seed "$SEED" -record 2>&1 | tail -n 12
+
+echo
+HW_BUCKET="$BUCKET" ./bin/highwater verify -seed "$SEED" -timeout 120s 2>&1 | tail -n 5

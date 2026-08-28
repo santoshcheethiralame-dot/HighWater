@@ -128,6 +128,20 @@ func Create(path string, h Header) (*Writer, error) {
 	return &Writer{f: f, bw: bw, enc: enc, path: path}, nil
 }
 
+// Append reopens an existing history for further operations.
+//
+// Used by the auditor to record its read-back into the same file. Those reads
+// genuinely happened, after the fault, and a checker that cannot see them cannot
+// detect loss that only became observable once the workload had stopped.
+func Append(path string) (*Writer, error) {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	bw := bufio.NewWriterSize(f, 32*1024)
+	return &Writer{f: f, bw: bw, enc: json.NewEncoder(bw), path: path}, nil
+}
+
 // Append records one operation. Safe for concurrent use.
 func (w *Writer) Append(op Op) error {
 	w.mu.Lock()

@@ -50,6 +50,9 @@ func dispatch(cmd string, args []string) error {
 	case "audit":
 		return auditCmd(args)
 
+	case "verify":
+		return verifyCmd(args)
+
 	case "-h", "--help", "help":
 		usage()
 		return nil

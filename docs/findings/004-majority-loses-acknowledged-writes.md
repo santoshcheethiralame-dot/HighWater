@@ -10,10 +10,20 @@ Identical procedure at two durability levels. In both, **both** other nodes were
 `SIGKILL`ed at the moment the disk queue showed writes acknowledged but not yet
 persisted.
 
-| Level | Peak disk queue | Kill fired at | Throughput | Acknowledged writes lost |
+| Level | Peak disk queue | Kill fired at | Acknowledged writes lost | Linearizable? |
 |---|---|---|---|---|
-| `majority` | 464 | 464 items | 220 ops/sec | **57** |
-| `persistToMajority` | 23 | 23 items | 20 ops/sec | **0** |
+| `majority` | 533 | 533 items | **56** | **No** |
+| `persistToMajority` | 24 | 24 items | **0** | Yes |
+
+Two independent methods agree on both arms. `audit` compares each key's final
+value against the last write its client was told had succeeded. `verify` runs
+[Porcupine](https://github.com/anishathalye/porcupine) over the recorded history
+and asks whether *any* total order consistent with real time exists. One is a
+direct value comparison; the other is a general linearizability check that knows
+nothing about durability levels. They reach the same conclusion.
+
+An earlier run of the same shape lost 57 writes at `majority`, so the count is
+stable in magnitude across repetitions.
 
 Sample losses:
 
@@ -82,6 +92,33 @@ The first control run therefore never fired at all (threshold 300, peak 32), and
 proved nothing. It was re-run with the threshold lowered to 15 so the kill
 actually landed at queue depth 23 — a genuine kill, in the same condition,
 losing nothing.
+
+## Why the read-back had to be part of the history
+
+The first attempt to confirm this with Porcupine reported the data-loss run as
+**linearizable**, despite 56 acknowledged writes being destroyed. That was
+correct, and it is the most useful methodological lesson here.
+
+The workload stops when the nodes die. The lost writes were acknowledged in the
+final moments, and nothing ever read the stale values *during the run*.
+Linearizability is a property of an observed history: if no operation observes
+the inconsistency, no violation exists in that history. The loss became
+observable only after the last read.
+
+So a within-run linearizability check **cannot detect data loss that occurs after
+the last read**, which for a fault that kills the cluster is most of it.
+
+`audit -record` fixes it by appending the read-back into the history. Those reads
+genuinely happened, at real times, after the fault — they belong there. With them
+present, Porcupine finds no valid total order and reports the violation
+independently.
+
+The two checks are complementary and neither subsumes the other:
+
+| Check | Detects |
+|---|---|
+| `verify` (Porcupine) | violations observable *within* a run |
+| `audit` | loss visible only *after* it |
 
 ## The cost
 

@@ -40,6 +40,8 @@ func auditCmd(args []string) error {
 	dir := fs.String("dir", "histories", "directory holding run files")
 	seed := fs.Int64("seed", 0, "seed of the run to audit (0 = most recent)")
 	bucket := fs.String("bucket", "", "bucket to read back (default: the run's own)")
+	record := fs.Bool("record", false,
+		"append the read-back to the history, so verify can see post-fault reads")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -118,6 +120,19 @@ func auditCmd(args []string) error {
 	}
 	sort.Strings(keys)
 
+	// The read-back reads are real operations at real times. Recording them into
+	// the history is what lets the linearizability checker see loss that only
+	// became observable after the workload stopped — precisely the case a
+	// within-run check cannot reach.
+	var recorded *history.Writer
+	if *record {
+		recorded, err = history.Append(histPath)
+		if err != nil {
+			return fmt.Errorf("opening history for append: %w", err)
+		}
+		defer recorded.Close()
+	}
+
 	var checked, lost, explained, missing int
 	for _, key := range keys {
 		e := exp[key]
@@ -129,7 +144,32 @@ func auditCmd(args []string) error {
 		var d struct {
 			Value int64 `json:"value"`
 		}
+		invoke := time.Now().UnixNano()
 		res, err := col.Get(key, &gocb.GetOptions{Timeout: 10 * time.Second})
+		if recorded != nil {
+			op := history.Op{
+				Worker:        -1, // the auditor, not a workload client
+				Kind:          history.KindRead,
+				Key:           key,
+				InvokeNanos:   invoke,
+				CompleteNanos: time.Now().UnixNano(),
+				Outcome:       history.OutcomeOK,
+			}
+			if err == nil {
+				var seen struct {
+					Value int64 `json:"value"`
+				}
+				if res.Content(&seen) == nil {
+					v := seen.Value
+					op.Value = &v
+				}
+			} else if !errorIsNotFoundGocb(err) {
+				op.Outcome, op.ErrClass = history.Classify(err)
+			}
+			if appendErr := recorded.Append(op); appendErr != nil {
+				return fmt.Errorf("recording read-back: %w", appendErr)
+			}
+		}
 		switch {
 		case err != nil && errorIsNotFoundGocb(err):
 			if e.laterDelete {

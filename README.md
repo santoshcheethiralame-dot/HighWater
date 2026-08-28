@@ -2,10 +2,10 @@
 
 Watching Couchbase's durability protocol from the inside, while breaking it from the outside.
 
-> **Status: reproducing documented data loss.** The harness stands up a 3-node cluster, drives
+> **Status: reproducing documented data loss, confirmed two ways.** The harness stands up a 3-node cluster, drives
 > concurrent durable writes, and kills the majority *at the moment the disk queue shows writes
 > acknowledged but not yet persisted*. At `majority` durability that loses acknowledged writes — 57
-> in one run. At `persistToMajority`, none.
+> in one run, and the history is **not linearizable**. At `persistToMajority`, none, and it is.
 > ([finding 004](docs/findings/004-majority-loses-acknowledged-writes.md))
 >
 > Observing any of this required extending `gocbcore`, which could not see SyncWrites at all:
@@ -220,7 +220,10 @@ replicas. That asymmetry is its own invariant.
 - [x] **Phase 3** — nemesis: freeze (cgroup), kill, stop, partition — seeded and always recovered
 - [x] **Phase 4a** — condition-triggered faults; `audit` re-reads the cluster and decides whether
       every acknowledged write survived
-- [ ] **Phase 4b** — Porcupine linearizability over the register model; remaining invariants
+- [x] **Phase 4b** — Porcupine linearizability over the register model, confirming the loss
+      independently of the audit
+- [ ] **Phase 5** — remaining invariants (pending-read semantics, `SYNC_WRITE_IN_PROGRESS`,
+      HCS ≤ HPS, the five rollback cases individually)
 
 ## Related work
 
