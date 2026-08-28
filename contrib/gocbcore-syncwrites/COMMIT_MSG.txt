@@ -58,6 +58,26 @@ UseSyncWrites, and a StreamObserver that does not implement the new interface
 continues to ignore these messages exactly as before. No existing implementation
 needs updating.
 
+The three decoders are extracted from the switch in dcpcomponent as pure
+functions over *memd.Packet so they can be tested directly. The switch cases are
+thin as a result.
+
+Tests
+-----
+Eleven, in the existing stdlib style, adding no dependencies.
+
+dcp_syncwrites_test.go covers field-by-field decoding of prepare, commit and
+abort, the deleted flag, stream IDs, the durability-level constants against the
+server's encoding, and the short-packet guard for every truncated length below
+the required size. It also pins that longer-than-expected extras are accepted, so
+a future server adding trailing fields does not break existing consumers.
+
+memd/cmdcode_syncwrites_test.go pins the four opcode values and their Name()
+strings, and asserts that prepare, commit and abort are collection-encoded while
+seqno_acknowledged is not. A wrong opcode would not fail loudly - the consumer
+would never match the command and would drop the message, which is the failure
+this change exists to remove.
+
 Result
 ------
 A consumer that sets DCPConfig.UseSyncWrites and implements

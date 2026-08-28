@@ -1,8 +1,14 @@
-diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/dcp_syncwrites.go /home/santosh/gocbcore-patched/dcp_syncwrites.go
+diff -ruN '--exclude=.git' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/dcp_syncwrites.go /home/santosh/gocbcore-patched/dcp_syncwrites.go
 --- a/dcp_syncwrites.go	1970-01-01 00:00:00.000000000 +0000
-+++ b/dcp_syncwrites.go	2026-08-28 08:32:03.366278253 +0000
-@@ -0,0 +1,82 @@
++++ b/dcp_syncwrites.go	2026-08-28 11:15:28.907964822 +0000
+@@ -0,0 +1,171 @@
 +package gocbcore
++
++import (
++	"encoding/binary"
++
++	"github.com/couchbase/gocbcore/v10/memd"
++)
 +
 +// This file adds consumer-side support for the SyncWrite messages of the
 +// Database Change Protocol: prepare, commit and abort.
@@ -84,7 +90,314 @@ diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santos
 +	Commit(commit DcpCommit)
 +	Abort(abort DcpAbort)
 +}
-diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/dcpagent.go /home/santosh/gocbcore-patched/dcpagent.go
++
++// decodeDcpPrepare parses a CMD_DCPPREPARE packet.
++//
++// Extras are 31 bytes:
++//
++//	 0  by_seqno          uint64
++//	 8  rev_seqno         uint64
++//	16  flags             uint32
++//	20  expiration        uint32
++//	24  lock_time         uint32
++//	28  NRU               uint8
++//	29  deleted           uint8
++//	30  durability level  uint8
++//
++// The key follows the extras and the value is optional. Returns false on a short
++// packet rather than slicing out of bounds: a malformed frame from the network
++// must not take down the consumer.
++func decodeDcpPrepare(pkt *memd.Packet) (DcpPrepare, bool) {
++	if len(pkt.Extras) < 31 {
++		return DcpPrepare{}, false
++	}
++	prepare := DcpPrepare{
++		SeqNo:           binary.BigEndian.Uint64(pkt.Extras[0:]),
++		RevNo:           binary.BigEndian.Uint64(pkt.Extras[8:]),
++		Flags:           binary.BigEndian.Uint32(pkt.Extras[16:]),
++		Expiry:          binary.BigEndian.Uint32(pkt.Extras[20:]),
++		LockTime:        binary.BigEndian.Uint32(pkt.Extras[24:]),
++		Nru:             pkt.Extras[28],
++		Deleted:         pkt.Extras[29] != 0,
++		DurabilityLevel: DcpDurabilityLevel(pkt.Extras[30]),
++		Cas:             pkt.Cas,
++		Datatype:        pkt.Datatype,
++		VbID:            pkt.Vbucket,
++		CollectionID:    pkt.CollectionID,
++		Key:             pkt.Key,
++		Value:           pkt.Value,
++	}
++	if pkt.StreamIDFrame != nil {
++		prepare.StreamID = pkt.StreamIDFrame.StreamID
++	}
++	return prepare, true
++}
++
++// decodeDcpCommit parses a CMD_DCPCOMMIT packet.
++//
++// Extras are 16 bytes: prepared_seqno then commit_seqno. The key is present and
++// there is no value.
++func decodeDcpCommit(pkt *memd.Packet) (DcpCommit, bool) {
++	if len(pkt.Extras) < 16 {
++		return DcpCommit{}, false
++	}
++	commit := DcpCommit{
++		PreparedSeqNo: binary.BigEndian.Uint64(pkt.Extras[0:]),
++		CommitSeqNo:   binary.BigEndian.Uint64(pkt.Extras[8:]),
++		VbID:          pkt.Vbucket,
++		CollectionID:  pkt.CollectionID,
++		Key:           pkt.Key,
++	}
++	if pkt.StreamIDFrame != nil {
++		commit.StreamID = pkt.StreamIDFrame.StreamID
++	}
++	return commit, true
++}
++
++// decodeDcpAbort parses a CMD_DCPABORT packet.
++//
++// Extras are 16 bytes: prepared_seqno then abort_seqno.
++func decodeDcpAbort(pkt *memd.Packet) (DcpAbort, bool) {
++	if len(pkt.Extras) < 16 {
++		return DcpAbort{}, false
++	}
++	abort := DcpAbort{
++		PreparedSeqNo: binary.BigEndian.Uint64(pkt.Extras[0:]),
++		AbortSeqNo:    binary.BigEndian.Uint64(pkt.Extras[8:]),
++		VbID:          pkt.Vbucket,
++		CollectionID:  pkt.CollectionID,
++		Key:           pkt.Key,
++	}
++	if pkt.StreamIDFrame != nil {
++		abort.StreamID = pkt.StreamIDFrame.StreamID
++	}
++	return abort, true
++}
+diff -ruN '--exclude=.git' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/dcp_syncwrites_test.go /home/santosh/gocbcore-patched/dcp_syncwrites_test.go
+--- a/dcp_syncwrites_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/dcp_syncwrites_test.go	2026-08-28 11:16:21.866886210 +0000
+@@ -0,0 +1,220 @@
++package gocbcore
++
++import (
++	"bytes"
++	"encoding/binary"
++	"testing"
++
++	"github.com/couchbase/gocbcore/v10/memd"
++)
++
++// prepareExtras builds the 31-byte extras block of a DCP prepare.
++func prepareExtras(bySeqno, revSeqno uint64, flags, expiry, lockTime uint32,
++	nru, deleted, level uint8) []byte {
++	e := make([]byte, 31)
++	binary.BigEndian.PutUint64(e[0:], bySeqno)
++	binary.BigEndian.PutUint64(e[8:], revSeqno)
++	binary.BigEndian.PutUint32(e[16:], flags)
++	binary.BigEndian.PutUint32(e[20:], expiry)
++	binary.BigEndian.PutUint32(e[24:], lockTime)
++	e[28] = nru
++	e[29] = deleted
++	e[30] = level
++	return e
++}
++
++// seqnoPairExtras builds the 16-byte extras block shared by commit and abort.
++func seqnoPairExtras(first, second uint64) []byte {
++	e := make([]byte, 16)
++	binary.BigEndian.PutUint64(e[0:], first)
++	binary.BigEndian.PutUint64(e[8:], second)
++	return e
++}
++
++func TestDecodeDcpPrepare(t *testing.T) {
++	pkt := &memd.Packet{
++		Command:      memd.CmdDcpPrepare,
++		Vbucket:      7,
++		Cas:          0x1122334455667788,
++		Datatype:     0x01,
++		CollectionID: 42,
++		Key:          []byte("order::7"),
++		Value:        []byte(`{"a":1}`),
++		Extras: prepareExtras(
++			100,        // by_seqno
++			5,          // rev_seqno
++			0xdeadbeef, // flags
++			3600,       // expiration
++			0,          // lock_time
++			2,          // NRU
++			0,          // deleted
++			uint8(DcpDurabilityLevelPersistToMajority),
++		),
++	}
++
++	prepare, ok := decodeDcpPrepare(pkt)
++	if !ok {
++		t.Fatal("decodeDcpPrepare returned false for a well-formed packet")
++	}
++
++	if prepare.SeqNo != 100 {
++		t.Errorf("SeqNo = %d, want 100", prepare.SeqNo)
++	}
++	if prepare.RevNo != 5 {
++		t.Errorf("RevNo = %d, want 5", prepare.RevNo)
++	}
++	if prepare.Flags != 0xdeadbeef {
++		t.Errorf("Flags = %#x, want 0xdeadbeef", prepare.Flags)
++	}
++	if prepare.Expiry != 3600 {
++		t.Errorf("Expiry = %d, want 3600", prepare.Expiry)
++	}
++	if prepare.Nru != 2 {
++		t.Errorf("Nru = %d, want 2", prepare.Nru)
++	}
++	if prepare.Deleted {
++		t.Error("Deleted = true, want false")
++	}
++	if prepare.DurabilityLevel != DcpDurabilityLevelPersistToMajority {
++		t.Errorf("DurabilityLevel = %d, want persistToMajority", prepare.DurabilityLevel)
++	}
++	if prepare.Cas != 0x1122334455667788 {
++		t.Errorf("Cas = %#x", prepare.Cas)
++	}
++	if prepare.VbID != 7 {
++		t.Errorf("VbID = %d, want 7", prepare.VbID)
++	}
++	if prepare.CollectionID != 42 {
++		t.Errorf("CollectionID = %d, want 42", prepare.CollectionID)
++	}
++	if !bytes.Equal(prepare.Key, []byte("order::7")) {
++		t.Errorf("Key = %q, want order::7", prepare.Key)
++	}
++	if !bytes.Equal(prepare.Value, []byte(`{"a":1}`)) {
++		t.Errorf("Value = %q", prepare.Value)
++	}
++}
++
++func TestDecodeDcpPrepareDeletedFlag(t *testing.T) {
++	pkt := &memd.Packet{
++		Extras: prepareExtras(1, 1, 0, 0, 0, 0, 1, uint8(DcpDurabilityLevelMajority)),
++	}
++	prepare, ok := decodeDcpPrepare(pkt)
++	if !ok {
++		t.Fatal("decode failed")
++	}
++	if !prepare.Deleted {
++		t.Error("Deleted = false, want true — a durable delete is a prepare with the flag set")
++	}
++}
++
++func TestDecodeDcpPrepareStreamID(t *testing.T) {
++	pkt := &memd.Packet{
++		Extras:        prepareExtras(1, 1, 0, 0, 0, 0, 0, 1),
++		StreamIDFrame: &memd.StreamIDFrame{StreamID: 9},
++	}
++	prepare, ok := decodeDcpPrepare(pkt)
++	if !ok {
++		t.Fatal("decode failed")
++	}
++	if prepare.StreamID != 9 {
++		t.Errorf("StreamID = %d, want 9", prepare.StreamID)
++	}
++}
++
++func TestDecodeDcpCommit(t *testing.T) {
++	pkt := &memd.Packet{
++		Command:      memd.CmdDcpCommit,
++		Vbucket:      3,
++		CollectionID: 8,
++		Key:          []byte("k"),
++		Extras:       seqnoPairExtras(41, 42),
++	}
++	commit, ok := decodeDcpCommit(pkt)
++	if !ok {
++		t.Fatal("decodeDcpCommit returned false for a well-formed packet")
++	}
++	if commit.PreparedSeqNo != 41 {
++		t.Errorf("PreparedSeqNo = %d, want 41", commit.PreparedSeqNo)
++	}
++	if commit.CommitSeqNo != 42 {
++		t.Errorf("CommitSeqNo = %d, want 42", commit.CommitSeqNo)
++	}
++	if commit.VbID != 3 || commit.CollectionID != 8 {
++		t.Errorf("VbID = %d, CollectionID = %d; want 3, 8", commit.VbID, commit.CollectionID)
++	}
++	if !bytes.Equal(commit.Key, []byte("k")) {
++		t.Errorf("Key = %q, want k", commit.Key)
++	}
++}
++
++func TestDecodeDcpAbort(t *testing.T) {
++	pkt := &memd.Packet{
++		Command: memd.CmdDcpAbort,
++		Vbucket: 4,
++		Key:     []byte("k"),
++		Extras:  seqnoPairExtras(50, 51),
++	}
++	abort, ok := decodeDcpAbort(pkt)
++	if !ok {
++		t.Fatal("decodeDcpAbort returned false for a well-formed packet")
++	}
++	if abort.PreparedSeqNo != 50 {
++		t.Errorf("PreparedSeqNo = %d, want 50", abort.PreparedSeqNo)
++	}
++	if abort.AbortSeqNo != 51 {
++		t.Errorf("AbortSeqNo = %d, want 51", abort.AbortSeqNo)
++	}
++}
++
++// TestDecodeRejectsShortPackets covers the guards. A truncated frame arriving
++// from the network must be rejected rather than slicing out of bounds and
++// panicking inside the IO goroutine.
++func TestDecodeRejectsShortPackets(t *testing.T) {
++	for n := 0; n < 31; n++ {
++		if _, ok := decodeDcpPrepare(&memd.Packet{Extras: make([]byte, n)}); ok {
++			t.Errorf("prepare with %d extras bytes accepted, want rejected", n)
++		}
++	}
++	for n := 0; n < 16; n++ {
++		if _, ok := decodeDcpCommit(&memd.Packet{Extras: make([]byte, n)}); ok {
++			t.Errorf("commit with %d extras bytes accepted, want rejected", n)
++		}
++		if _, ok := decodeDcpAbort(&memd.Packet{Extras: make([]byte, n)}); ok {
++			t.Errorf("abort with %d extras bytes accepted, want rejected", n)
++		}
++	}
++}
++
++// TestDecodeAcceptsLongerExtras: the server may add trailing fields in a future
++// version. Decoding the prefix it knows and ignoring the rest is what keeps a
++// consumer working across server upgrades.
++func TestDecodeAcceptsLongerExtras(t *testing.T) {
++	extras := append(prepareExtras(1, 2, 3, 4, 5, 6, 0, 1), 0xff, 0xff)
++	if _, ok := decodeDcpPrepare(&memd.Packet{Extras: extras}); !ok {
++		t.Error("prepare with extra trailing bytes rejected, want accepted")
++	}
++
++	longer := append(seqnoPairExtras(1, 2), 0xff)
++	if _, ok := decodeDcpCommit(&memd.Packet{Extras: longer}); !ok {
++		t.Error("commit with extra trailing bytes rejected, want accepted")
++	}
++}
++
++func TestDurabilityLevelValues(t *testing.T) {
++	// These must match the server's encoding; a mismatch would silently
++	// mislabel every prepare.
++	cases := []struct {
++		level DcpDurabilityLevel
++		want  uint8
++	}{
++		{DcpDurabilityLevelMajority, 0x01},
++		{DcpDurabilityLevelMajorityAndPersistActive, 0x02},
++		{DcpDurabilityLevelPersistToMajority, 0x03},
++	}
++	for _, c := range cases {
++		if uint8(c.level) != c.want {
++			t.Errorf("level %v = %#x, want %#x", c.level, uint8(c.level), c.want)
++		}
++	}
++}
+diff -ruN '--exclude=.git' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/dcpagent.go /home/santosh/gocbcore-patched/dcpagent.go
 --- a/dcpagent.go	2026-08-28 04:53:20.124152943 +0000
 +++ b/dcpagent.go	2026-08-28 06:01:48.983523341 +0000
 @@ -263,6 +263,7 @@
@@ -95,7 +408,7 @@ diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santos
  				backfillOrderStr:             dcpBackfillOrderStr,
  				priorityStr:                  dcpPriorityStr,
  				bufferSize:                   dcpBufferSize,
-diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/dcpagent_config.go /home/santosh/gocbcore-patched/dcpagent_config.go
+diff -ruN '--exclude=.git' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/dcpagent_config.go /home/santosh/gocbcore-patched/dcpagent_config.go
 --- a/dcpagent_config.go	2026-08-28 04:53:20.124152943 +0000
 +++ b/dcpagent_config.go	2026-08-28 06:01:49.271519711 +0000
 @@ -43,9 +43,22 @@
@@ -124,90 +437,50 @@ diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santos
  	UseStreamID              bool
  	UseOSOBackfill           bool
  	BackfillOrder            DCPBackfillOrder
-diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/dcpcomponent.go /home/santosh/gocbcore-patched/dcpcomponent.go
+diff -ruN '--exclude=.git' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/dcpcomponent.go /home/santosh/gocbcore-patched/dcpcomponent.go
 --- a/dcpcomponent.go	2026-08-28 04:53:20.124152943 +0000
-+++ b/dcpcomponent.go	2026-08-28 10:32:05.461987338 +0000
-@@ -250,6 +250,79 @@
++++ b/dcpcomponent.go	2026-08-28 11:14:52.624704045 +0000
+@@ -250,6 +250,39 @@
  				}
  				evtHandler.ModifyCollection(modification)
  			}
 +		case memd.CmdDcpPrepare:
-+			// Extras are 31 bytes: by_seqno, rev_seqno, flags, expiration,
-+			// lock_time, NRU, deleted, durability level.
-+			if len(resp.Extras) < 31 {
++			syncObs, ok := evtHandler.(StreamObserverSyncWrites)
++			if !ok {
++				return
++			}
++			prepare, ok := decodeDcpPrepare(resp.Packet)
++			if !ok {
 +				logWarnf("Invalid DCP prepare packet, extras %d bytes", len(resp.Extras))
 +				return
 +			}
++			syncObs.Prepare(prepare)
++		case memd.CmdDcpCommit:
 +			syncObs, ok := evtHandler.(StreamObserverSyncWrites)
 +			if !ok {
 +				return
 +			}
-+			prepare := DcpPrepare{
-+				SeqNo:           binary.BigEndian.Uint64(resp.Extras[0:]),
-+				RevNo:           binary.BigEndian.Uint64(resp.Extras[8:]),
-+				Flags:           binary.BigEndian.Uint32(resp.Extras[16:]),
-+				Expiry:          binary.BigEndian.Uint32(resp.Extras[20:]),
-+				LockTime:        binary.BigEndian.Uint32(resp.Extras[24:]),
-+				Nru:             resp.Extras[28],
-+				Deleted:         resp.Extras[29] != 0,
-+				DurabilityLevel: DcpDurabilityLevel(resp.Extras[30]),
-+				Cas:             resp.Cas,
-+				Datatype:        resp.Datatype,
-+				VbID:            resp.Vbucket,
-+				CollectionID:    resp.CollectionID,
-+				Key:             resp.Key,
-+				Value:           resp.Value,
-+			}
-+			if resp.StreamIDFrame != nil {
-+				prepare.StreamID = resp.StreamIDFrame.StreamID
-+			}
-+			syncObs.Prepare(prepare)
-+		case memd.CmdDcpCommit:
-+			// Extras are 16 bytes: prepared_seqno, commit_seqno.
-+			if len(resp.Extras) < 16 {
++			commit, ok := decodeDcpCommit(resp.Packet)
++			if !ok {
 +				logWarnf("Invalid DCP commit packet, extras %d bytes", len(resp.Extras))
 +				return
 +			}
-+			syncObs, ok := evtHandler.(StreamObserverSyncWrites)
-+			if !ok {
-+				return
-+			}
-+			commit := DcpCommit{
-+				PreparedSeqNo: binary.BigEndian.Uint64(resp.Extras[0:]),
-+				CommitSeqNo:   binary.BigEndian.Uint64(resp.Extras[8:]),
-+				VbID:          resp.Vbucket,
-+				CollectionID:  resp.CollectionID,
-+				Key:           resp.Key,
-+			}
-+			if resp.StreamIDFrame != nil {
-+				commit.StreamID = resp.StreamIDFrame.StreamID
-+			}
 +			syncObs.Commit(commit)
 +		case memd.CmdDcpAbort:
-+			// Extras are 16 bytes: prepared_seqno, abort_seqno.
-+			if len(resp.Extras) < 16 {
-+				logWarnf("Invalid DCP abort packet, extras %d bytes", len(resp.Extras))
-+				return
-+			}
 +			syncObs, ok := evtHandler.(StreamObserverSyncWrites)
 +			if !ok {
 +				return
 +			}
-+			abort := DcpAbort{
-+				PreparedSeqNo: binary.BigEndian.Uint64(resp.Extras[0:]),
-+				AbortSeqNo:    binary.BigEndian.Uint64(resp.Extras[8:]),
-+				VbID:          resp.Vbucket,
-+				CollectionID:  resp.CollectionID,
-+				Key:           resp.Key,
-+			}
-+			if resp.StreamIDFrame != nil {
-+				abort.StreamID = resp.StreamIDFrame.StreamID
++			abort, ok := decodeDcpAbort(resp.Packet)
++			if !ok {
++				logWarnf("Invalid DCP abort packet, extras %d bytes", len(resp.Extras))
++				return
 +			}
 +			syncObs.Abort(abort)
  		case memd.CmdDcpStreamEnd:
  			code := memd.StreamEndStatus(binary.BigEndian.Uint32(resp.Extras[0:]))
  			end := DcpStreamEnd{
-diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/memd/cidsupporttable.go /home/santosh/gocbcore-patched/memd/cidsupporttable.go
+diff -ruN '--exclude=.git' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/memd/cidsupporttable.go /home/santosh/gocbcore-patched/memd/cidsupporttable.go
 --- a/memd/cidsupporttable.go	2026-08-28 04:53:20.136337743 +0000
 +++ b/memd/cidsupporttable.go	2026-08-28 08:33:02.908331655 +0000
 @@ -35,6 +35,9 @@
@@ -220,7 +493,7 @@ diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santos
  }
  
  func makeCidSupportedTable() []bool {
-diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/memd/cmdcode.go /home/santosh/gocbcore-patched/memd/cmdcode.go
+diff -ruN '--exclude=.git' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/memd/cmdcode.go /home/santosh/gocbcore-patched/memd/cmdcode.go
 --- a/memd/cmdcode.go	2026-08-28 04:53:20.136337743 +0000
 +++ b/memd/cmdcode.go	2026-08-28 08:30:51.200638351 +0000
 @@ -47,6 +47,10 @@
@@ -249,7 +522,64 @@ diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santos
  	case CmdDcpFlush:
  		return "CMD_DCPFLUSH"
  	case CmdDcpSetVbucketState:
-diff -ruN '--exclude=.git' '--exclude=*_test.go' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/memdclientdialer_component.go /home/santosh/gocbcore-patched/memdclientdialer_component.go
+diff -ruN '--exclude=.git' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/memd/cmdcode_syncwrites_test.go /home/santosh/gocbcore-patched/memd/cmdcode_syncwrites_test.go
+--- a/memd/cmdcode_syncwrites_test.go	1970-01-01 00:00:00.000000000 +0000
++++ b/memd/cmdcode_syncwrites_test.go	2026-08-28 11:16:55.130207888 +0000
+@@ -0,0 +1,53 @@
++package memd
++
++import "testing"
++
++// The opcode values come from kv_engine's include/mcbp/protocol/opcode.h. A
++// wrong value here would not fail loudly: the consumer would simply never match
++// the command and would drop the message, which is the exact failure this change
++// exists to remove.
++func TestSyncWriteOpcodeValues(t *testing.T) {
++	cases := []struct {
++		cmd  CmdCode
++		want CmdCode
++		name string
++	}{
++		{CmdDcpPrepare, 0x60, "CMD_DCPPREPARE"},
++		{CmdDcpSeqnoAcknowledged, 0x61, "CMD_DCPSEQNOACKNOWLEDGED"},
++		{CmdDcpCommit, 0x62, "CMD_DCPCOMMIT"},
++		{CmdDcpAbort, 0x63, "CMD_DCPABORT"},
++	}
++	for _, c := range cases {
++		if c.cmd != c.want {
++			t.Errorf("%s = %#x, want %#x", c.name, uint8(c.cmd), uint8(c.want))
++		}
++		if got := c.cmd.Name(); got != c.name {
++			t.Errorf("Name() = %q, want %q", got, c.name)
++		}
++	}
++}
++
++// TestSyncWriteOpsSupportCollections is the one most easily missed.
++//
++// Without these entries the packet layer does not strip the leading ULEB128
++// collection ID, so keys arrive with a binary prefix and CollectionID is always
++// zero. The failure is silent and produces plausible-looking keys rather than an
++// error, which makes it very hard to notice after the fact.
++func TestSyncWriteOpsSupportCollections(t *testing.T) {
++	for _, cmd := range []CmdCode{CmdDcpPrepare, CmdDcpCommit, CmdDcpAbort} {
++		if !IsCommandCollectionEncoded(cmd) {
++			t.Errorf("%s is not collection-encoded; keys will keep their "+
++				"ULEB128 collection-ID prefix and CollectionID will always be 0",
++				cmd.Name())
++		}
++	}
++}
++
++// TestSeqnoAcknowledgedIsNotCollectionEncoded guards the boundary. It flows
++// consumer to producer and carries no key, so adding it to the table would be
++// wrong.
++func TestSeqnoAcknowledgedIsNotCollectionEncoded(t *testing.T) {
++	if IsCommandCollectionEncoded(CmdDcpSeqnoAcknowledged) {
++		t.Error("CMD_DCPSEQNOACKNOWLEDGED should not be collection-encoded")
++	}
++}
+diff -ruN '--exclude=.git' '--exclude=go.sum' /home/santosh/go/pkg/mod/github.com/couchbase/gocbcore/v10@v10.9.3/memdclientdialer_component.go /home/santosh/gocbcore-patched/memdclientdialer_component.go
 --- a/memdclientdialer_component.go	2026-08-28 04:53:20.144460942 +0000
 +++ b/memdclientdialer_component.go	2026-08-28 06:01:48.983523341 +0000
 @@ -74,6 +74,7 @@

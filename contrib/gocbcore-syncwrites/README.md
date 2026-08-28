@@ -39,6 +39,28 @@ Opt-in twice over: nothing changes unless a caller sets `UseSyncWrites`, and a
 `StreamObserver` that does not implement the new interface ignores these messages
 exactly as before. No existing implementation needs updating.
 
+## Tests
+
+Eleven, in the project's existing stdlib style, no new dependencies.
+
+`dcp_syncwrites_test.go` covers the decoders: field-by-field decoding of a
+well-formed prepare, commit and abort; the `deleted` flag; stream IDs; the
+durability-level constants against the server's encoding; and the short-packet
+guards for **every** truncated length from 0 up to the required size, since a
+malformed frame from the network must be rejected rather than panicking inside an
+IO goroutine. It also pins that longer-than-expected extras are accepted, so a
+future server adding trailing fields does not break existing consumers.
+
+`memd/cmdcode_syncwrites_test.go` pins the four opcode values against
+`kv_engine`'s `opcode.h` and their `Name()` strings, and asserts that prepare,
+commit and abort are collection-encoded while `seqno_acknowledged` is not. A
+wrong opcode would not fail loudly — the consumer would simply never match the
+command and drop the message, which is the exact failure this change removes.
+
+To make the decoders testable they were extracted from the switch in
+`dcpcomponent.go` into three pure functions taking a `*memd.Packet`. The switch
+cases are now thin.
+
 ## Verified
 
 Couchbase Server 8.0.2 Enterprise, 3 nodes, Magma, 128 vBuckets:
@@ -50,6 +72,9 @@ Couchbase Server 8.0.2 Enterprise, 3 nodes, Magma, 128 vBuckets:
 Under repeated node kills the accounting still balances — 4934 prepares
 resolving to 4888 commits and 45 aborts, 1 pending — and every abort correlates
 exactly with the operation its client was told was ambiguous.
+
+The patch has also been applied to a pristine `v10.9.3` checkout, built, and had
+its tests run there, independently of the working copy it was developed in.
 
 ## Submitting
 
@@ -106,7 +131,10 @@ and re-pushing with the same `Change-Id`, which creates patch set 2, 3, and so o
 
 - Rebase onto current `master` rather than `v10.9.3` — this patch was developed
   against the released tag, and `dcpcomponent.go` may have moved.
-- Add tests. There are none here, and this repository has `_test.go` files
-  throughout; a change to packet decoding will reasonably be expected to carry
-  coverage for the three new opcodes and for the short-packet guards.
-- Re-verify against the server version you claim in the commit message.
+- Re-verify against the server version claimed in the commit message.
+- Consider whether the maintainers would prefer the decoders to stay inline in
+  the switch. Extracting them was done for testability and is easy to revert if
+  they disagree; the tests are the part worth defending.
+
+Running the root-package tests requires network access to fetch `testify`, which
+this patch does not add — it is already a test dependency of the repository.
