@@ -47,6 +47,9 @@ func dispatch(cmd string, args []string) error {
 	case "check":
 		return checkCmd(args)
 
+	case "audit":
+		return auditCmd(args)
+
 	case "-h", "--help", "help":
 		usage()
 		return nil
