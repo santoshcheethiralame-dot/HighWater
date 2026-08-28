@@ -2,11 +2,13 @@
 
 Watching Couchbase's durability protocol from the inside, while breaking it from the outside.
 
-> **Status: first invariant decided.** The harness stands up a 3-node cluster, drives concurrent
-> durable writes, kills nodes underneath them, and watches every SyncWrite from prepare to commit or
-> abort. Under repeated node kills, **no acknowledged durable write was ever aborted** — verified by
-> exact correlation, not inference. Observing any of this required extending `gocbcore`, which could
-> not see SyncWrites at all: see
+> **Status: reproducing documented data loss.** The harness stands up a 3-node cluster, drives
+> concurrent durable writes, and kills the majority *at the moment the disk queue shows writes
+> acknowledged but not yet persisted*. At `majority` durability that loses acknowledged writes — 57
+> in one run. At `persistToMajority`, none.
+> ([finding 004](docs/findings/004-majority-loses-acknowledged-writes.md))
+>
+> Observing any of this required extending `gocbcore`, which could not see SyncWrites at all:
 > [finding 001](docs/findings/001-gocbcore-cannot-observe-syncwrites.md).
 
 ---
@@ -216,8 +218,9 @@ replicas. That asymmetry is its own invariant.
 - [x] **Phase 2** — stream resumption: persisted vBucket UUIDs, snapshot boundaries, rollback
       handling — verified against a real failover ([finding 002](docs/findings/002-failover-branches-most-vbuckets.md))
 - [x] **Phase 3** — nemesis: freeze (cgroup), kill, stop, partition — seeded and always recovered
-- [ ] **Phase 4** — remaining invariants, Porcupine linearizability, findings, report
-      *(first invariant decided: an acknowledged durable write is never aborted)*
+- [x] **Phase 4a** — condition-triggered faults; `audit` re-reads the cluster and decides whether
+      every acknowledged write survived
+- [ ] **Phase 4b** — Porcupine linearizability over the register model; remaining invariants
 
 ## Related work
 

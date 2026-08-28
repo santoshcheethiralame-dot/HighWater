@@ -45,6 +45,7 @@ type Event struct {
 	Target      string    `json:"target"`
 	InjectedAt  time.Time `json:"injected_at"`
 	RecoveredAt time.Time `json:"recovered_at"`
+	Why         string    `json:"why,omitempty"`
 	InjectErr   string    `json:"inject_err,omitempty"`
 	RecoverErr  string    `json:"recover_err,omitempty"`
 }
@@ -158,10 +159,15 @@ func (s Stop) Recover(ctx context.Context) error {
 // anecdote. Same seed and same node list means the same faults against the same
 // nodes at the same offsets.
 type Schedule struct {
-	Faults   []Fault
-	Hold     time.Duration // how long each fault stays applied
-	Interval time.Duration // gap between faults
-	Seed     int64
+	Faults []Fault
+	Hold   time.Duration // how long each fault stays applied
+	Seed   int64
+
+	// Trigger decides when each fault fires. A Timer reproduces the original
+	// fixed-interval behaviour; a condition trigger such as DiskQueue waits for
+	// the system to actually be in a state where the fault could reveal
+	// something.
+	Trigger Trigger
 }
 
 // Run applies faults until the context is cancelled, appending an Event per
@@ -174,16 +180,25 @@ func (s Schedule) Run(ctx context.Context, onEvent func(Event)) error {
 		return nil
 	}
 	rng := rand.New(rand.NewSource(s.Seed))
+	trigger := s.Trigger
+	if trigger == nil {
+		trigger = Timer{Every: 12 * time.Second}
+	}
 
 	for {
-		select {
-		case <-ctx.Done():
+		why, err := trigger.Wait(ctx)
+		if err != nil {
+			// A condition that never occurred is not a failure of the run, but it
+			// does mean nothing was tested. Report it rather than exiting quietly.
+			if ctx.Err() == nil && onEvent != nil {
+				onEvent(Event{Fault: "(none)", Target: "-", InjectedAt: time.Now(),
+					RecoveredAt: time.Now(), InjectErr: err.Error()})
+			}
 			return nil
-		case <-time.After(s.Interval):
 		}
 
 		f := s.Faults[rng.Intn(len(s.Faults))]
-		ev := Event{Fault: f.Name(), Target: f.Target(), InjectedAt: time.Now()}
+		ev := Event{Fault: f.Name(), Target: f.Target(), InjectedAt: time.Now(), Why: why}
 
 		if err := f.Inject(ctx); err != nil {
 			ev.InjectErr = err.Error()
@@ -202,12 +217,12 @@ func (s Schedule) Run(ctx context.Context, onEvent func(Event)) error {
 		// Recovery uses a fresh context: if the run was cancelled, the parent is
 		// already done, and recovery still has to happen.
 		recCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
-		err := f.Recover(recCtx)
+		recErr := f.Recover(recCtx)
 		cancel()
 
 		ev.RecoveredAt = time.Now()
-		if err != nil {
-			ev.RecoverErr = err.Error()
+		if recErr != nil {
+			ev.RecoverErr = recErr.Error()
 		}
 		if onEvent != nil {
 			onEvent(ev)

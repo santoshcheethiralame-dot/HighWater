@@ -40,6 +40,10 @@ func runCmd(args []string) error {
 	faults := fs.String("faults", "", "comma-separated: freeze,kill,stop,partition")
 	hold := fs.Duration("hold", 8*time.Second, "how long each fault is held")
 	every := fs.Duration("every", 12*time.Second, "gap between faults")
+	valueBytes := fs.Int("valuesize", 0,
+		"pad each document to this many bytes, to make the flusher fall behind")
+	queueMin := fs.Int("queue-min", 0,
+		"fire faults once the disk queue reaches this many items, instead of on a timer")
 	checkpoint := fs.String("checkpoint", "",
 		"resume the tap from this file, and save the new position back to it")
 	if err := fs.Parse(args); err != nil {
@@ -64,6 +68,7 @@ func runCmd(args []string) error {
 	opts.Duration = *duration
 	opts.KeySpace = *keyspace
 	opts.Durability = dl
+	opts.ValueBytes = *valueBytes
 
 	w, err := history.Create(path, history.Header{
 		Seed:       *seed,
@@ -134,7 +139,7 @@ func runCmd(args []string) error {
 
 	nemesisDone := make(chan struct{})
 	if *faults != "" {
-		sched, err := buildSchedule(*faults, *seed, cfg, *hold, *every)
+		sched, err := buildSchedule(*faults, *seed, cfg, *hold, *every, *queueMin, opts.Duration)
 		if err != nil {
 			return err
 		}
@@ -153,8 +158,12 @@ func runCmd(args []string) error {
 				} else if ev.RecoverErr != "" {
 					status = "RECOVERY FAILED: " + ev.RecoverErr
 				}
-				fmt.Printf("    [%s] %s %s — %s\n",
-					ev.InjectedAt.Format("15:04:05"), ev.Fault, ev.Target, status)
+				why := ev.Why
+				if why != "" {
+					why = " (" + why + ")"
+				}
+				fmt.Printf("    [%s] %s %s%s — %s\n",
+					ev.InjectedAt.Format("15:04:05"), ev.Fault, ev.Target, why, status)
 			})
 		}()
 	} else {
@@ -271,7 +280,7 @@ func runCmd(args []string) error {
 // UI and is the one cluster.sh talks to, so keeping it up means a wedged run can
 // still be diagnosed. It also keeps a stable vantage point for cbstats.
 func buildSchedule(spec string, seed int64, cfg config.Cluster,
-	hold, every time.Duration) (nemesis.Schedule, error) {
+	hold, every time.Duration, queueMin int, runFor time.Duration) (nemesis.Schedule, error) {
 
 	const network = "hw-net"
 
@@ -320,11 +329,28 @@ func buildSchedule(spec string, seed int64, cfg config.Cluster,
 		return nemesis.Schedule{}, fmt.Errorf("no faults selected from %q", spec)
 	}
 
+	// A timer fires whenever it happens to fire, which for a durability test is
+	// almost always an uninteresting moment. Triggering on the disk queue instead
+	// waits until there are writes acknowledged in memory but not yet on disk —
+	// the only state in which `majority` and `persistToMajority` can differ.
+	var trigger nemesis.Trigger = nemesis.Timer{Every: every}
+	if queueMin > 0 {
+		trigger = nemesis.DiskQueue{
+			Node:     "hw1",
+			Bucket:   cfg.Bucket,
+			User:     cfg.Username,
+			Pass:     cfg.Password,
+			Min:      queueMin,
+			Poll:     150 * time.Millisecond,
+			Deadline: runFor,
+		}
+	}
+
 	return nemesis.Schedule{
-		Faults:   faults,
-		Hold:     hold,
-		Interval: every,
-		Seed:     seed,
+		Faults:  faults,
+		Hold:    hold,
+		Seed:    seed,
+		Trigger: trigger,
 	}, nil
 }
 

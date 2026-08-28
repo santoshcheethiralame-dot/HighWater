@@ -44,6 +44,19 @@ type Options struct {
 
 	Durability gocb.DurabilityLevel
 	Timeout    time.Duration
+
+	// ValueBytes pads each document.
+	//
+	// Small documents flush faster than they can be produced, so the disk queue
+	// stays empty and the window between acknowledgement and persistence never
+	// opens. That is what made the first durability-level comparison unable to
+	// discriminate between `majority` and `persistToMajority` — there was no
+	// memory-only state to lose. Padding is the cheapest way to make the flusher
+	// fall behind.
+	ValueBytes int
+
+	// pad is derived from ValueBytes when a run starts.
+	pad string
 }
 
 // DefaultOptions returns a small, contention-heavy workload.
@@ -83,7 +96,22 @@ type Result struct {
 }
 
 type doc struct {
-	Value int64 `json:"value"`
+	Value int64  `json:"value"`
+	Pad   string `json:"pad,omitempty"`
+}
+
+// makePad builds the padding once per run. The content is irrelevant, only the
+// size matters, and regenerating it per write would measure the client's
+// allocator rather than the server's flusher.
+func makePad(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte('a' + i%26)
+	}
+	return string(b)
 }
 
 // Run executes the workload and appends every operation to w.
@@ -105,6 +133,8 @@ func Run(ctx context.Context, cfg config.Cluster, opts Options, w *history.Write
 		return nil, fmt.Errorf("bucket not ready: %w", err)
 	}
 	col := bucket.DefaultCollection()
+
+	opts.pad = makePad(opts.ValueBytes)
 
 	runCtx, cancel := context.WithTimeout(ctx, opts.Duration)
 	defer cancel()
