@@ -43,9 +43,13 @@ type VBState struct {
 	VBUUID    uint64
 	LastSeqNo uint64
 
+	SnapshotType gocbcore.SnapshotState
+
 	Mutations int
 	Deletions int
 	Snapshots int
+	V1Markers int
+	V2Markers int
 	Rollbacks int
 	Ended     bool
 	EndErr    error
@@ -67,6 +71,8 @@ type Stats struct {
 	Rollbacks int
 	MaxHPS    uint64
 	MaxHCS    uint64
+	V1Markers int
+	V2Markers int
 }
 
 // Recorder implements gocbcore.StreamObserver and accumulates per-vBucket state.
@@ -110,6 +116,8 @@ func (r *Recorder) Stats() Stats {
 		st.Mutations += s.Mutations
 		st.Deletions += s.Deletions
 		st.Snapshots += s.Snapshots
+		st.V1Markers += s.V1Markers
+		st.V2Markers += s.V2Markers
 		st.Rollbacks += s.Rollbacks
 		if !s.Ended {
 			st.Streams++
@@ -149,11 +157,32 @@ func (r *Recorder) SnapshotMarker(m gocbcore.DcpSnapshotMarker) {
 	s := r.vb(m.VbID)
 	s.SnapStart = m.StartSeqNo
 	s.SnapEnd = m.EndSeqNo
-	s.HighPreparedSeqNo = m.HighPreparedSeqNo
-	s.HighCompletedSeqNo = m.HighCompletedSeqNo
-	s.MaxVisibleSeqNo = m.MaxVisibleSeqNo
-	s.PurgeSeqNo = m.PurgeSeqNo
 	s.Snapshots++
+
+	// A stream interleaves V1 and V2 markers: V1 carries no durability fields, so
+	// they decode as zero. Assigning unconditionally would let every V1 marker
+	// erase the counters a V2 marker just delivered. Within a history branch these
+	// are monotonic, so keep the high-water mark — which is what the names mean.
+	//
+	// A rollback moves to a new branch and can legitimately move them backwards;
+	// resetVBOnRollback handles that, rather than weakening this rule.
+	s.HighPreparedSeqNo = max(s.HighPreparedSeqNo, m.HighPreparedSeqNo)
+	s.HighCompletedSeqNo = max(s.HighCompletedSeqNo, m.HighCompletedSeqNo)
+	s.MaxVisibleSeqNo = max(s.MaxVisibleSeqNo, m.MaxVisibleSeqNo)
+	s.PurgeSeqNo = max(s.PurgeSeqNo, m.PurgeSeqNo)
+
+	s.SnapshotType = m.SnapshotType
+
+	// gocbcore does not expose the marker version, so infer it: a V1 marker
+	// cannot carry these fields at all, and a V2 marker on a vBucket holding data
+	// always reports a non-zero MaxVisibleSeqNo. An empty vBucket's V2 marker is
+	// therefore counted as V1 here — acceptable for a coarse health signal, and
+	// the reason this is a diagnostic rather than an assertion.
+	if m.MaxVisibleSeqNo > 0 || m.HighCompletedSeqNo > 0 {
+		s.V2Markers++
+	} else {
+		s.V1Markers++
+	}
 }
 
 func (r *Recorder) Mutation(m gocbcore.DcpMutation) {

@@ -244,13 +244,13 @@ func checkDCP(ctx context.Context, cfg config.Cluster) (string, error) {
 	case st.MaxMVS == 0:
 		// MaxVisibleSeqNo appears in every V2 marker, so its absence means the
 		// producer is still sending V1 and there are no counters to read.
-		return "", fmt.Errorf("markers carry no V2 fields (MVS=0) after %d snapshots — still receiving V1",
-			st.Snapshots)
+		return "", fmt.Errorf("no V2 markers among %d snapshots (V1=%d) — negotiation did not take effect",
+			st.Snapshots, st.V1Markers)
 	case st.MaxHCS == 0:
 		return "", fmt.Errorf("V2 markers present (MVS=%d) but HighCompletedSeqNo never advanced",
 			st.MaxMVS)
 	}
 
-	return fmt.Sprintf("%d live mutations, %d snapshots, maxMVS=%d maxHPS=%d maxHCS=%d, %d rollbacks",
-		st.Mutations-before.Mutations, st.Snapshots, st.MaxMVS, st.MaxHPS, st.MaxHCS, st.Rollbacks), nil
+	return fmt.Sprintf("V2 markers %d/%d, maxMVS=%d maxHPS=%d maxHCS=%d, %d rollbacks",
+		st.V2Markers, st.Snapshots, st.MaxMVS, st.MaxHPS, st.MaxHCS, st.Rollbacks), nil
 }
