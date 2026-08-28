@@ -12,26 +12,43 @@ import (
 	"github.com/santoshcheethiralame-dot/highwater/internal/doctor"
 )
 
+const (
+	bold  = "\033[1m"
+	reset = "\033[0m"
+)
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
+	if err := dispatch(os.Args[1], os.Args[2:]); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
 
-	switch os.Args[1] {
+func dispatch(cmd string, args []string) error {
+	switch cmd {
 	case "doctor":
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
 		if !doctor.Run(ctx, config.Default()) {
 			os.Exit(1)
 		}
+		return nil
+
+	case "run":
+		return runCmd(args)
+
 	case "-h", "--help", "help":
 		usage()
+		return nil
+
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\n\n", os.Args[1])
 		usage()
-		os.Exit(2)
+		return fmt.Errorf("unknown command %q", cmd)
 	}
 }
 
@@ -41,10 +58,22 @@ func usage() {
 		"\n"+
 		"usage:\n"+
 		"  highwater doctor    verify the environment, end to end\n"+
+		"  highwater run       drive a workload while tapping DCP\n"+
+		"\n"+
+		"run flags:\n"+
+		"  -seed N             reproducible schedule (default: now)\n"+
+		"  -workers N          concurrent clients (default 8)\n"+
+		"  -duration D         how long to run (default 15s)\n"+
+		"  -keys N             distinct keys; fewer means more contention (default 16)\n"+
+		"  -durability LEVEL   none | majority | majorityAndPersistActive | persistToMajority\n"+
+		"  -out DIR            history directory (default histories)\n"+
+		"  -no-tap             skip the DCP tap\n"+
 		"\n"+
 		"environment:\n"+
-		"  HW_NODES   comma-separated node hostnames   (default hw1,hw2,hw3)\n"+
-		"  HW_USER    cluster username                 (default Administrator)\n"+
-		"  HW_PASS    cluster password                 (default highwater)\n"+
-		"  HW_BUCKET  bucket under test                (default hw-r1)\n")
+		"  HW_NODES   comma-separated node addresses\n"+
+		"  HW_USER    cluster username\n"+
+		"  HW_PASS    cluster password\n"+
+		"  HW_BUCKET  bucket under test\n"+
+		"\n"+
+		"Settings are read from .highwater.env, written by cluster.sh.\n")
 }

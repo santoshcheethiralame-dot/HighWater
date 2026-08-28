@@ -91,6 +91,49 @@ streaming from seqno 0 serves a disk backfill of history whose SyncWrites settle
 asserts that every durable write is seen as a prepare and resolved by a commit. If that passes, the
 harness can watch the durability protocol run.
 
+## Running a workload
+
+```bash
+./bin/highwater run -seed 42 -duration 30s -workers 8 -keys 16 -durability majority
+```
+
+Drives concurrent clients while tapping DCP, and writes both views of the same interval:
+
+```
+  6641 ops: 6633 ok, 0 fail, 8 indeterminate
+
+  outcomes by class:
+    request_canceled                 8
+
+  protocol view:
+    prepares            4325
+    commits             4325
+    aborts              0
+    still pending       0
+    orphan resolutions  0
+```
+
+The history is JSON Lines, so a run killed mid-flight still leaves everything up to that point
+readable. Every write carries a globally unique increasing value, so a read can be traced to the
+exact write that produced it — with opaque or repeated values a checker cannot tell which of
+several concurrent writes a read observed.
+
+**Three outcomes, not two.** An operation is `ok`, `fail`, or `info` (indeterminate). The
+classification rule is deliberately asymmetric: anything not *positively known* to have failed is
+recorded as indeterminate, including unrecognised errors. Calling an ambiguous result a failure
+lets the checker assert a write did not happen — and if it did, the checker reports a violation
+that never occurred. One error invents bugs, the other only misses them.
+
+The `request_canceled` entries above are in-flight operations cut off when the run's own deadline
+fired. They are genuinely indeterminate and are recorded as such rather than discarded.
+
+A durability comparison falls straight out, same seed shape, same cluster:
+
+| Level | Throughput |
+|---|---|
+| `majority` | 664 ops/sec |
+| `persistToMajority` | 238 ops/sec |
+
 ## Design notes
 
 **Magma at 128 vBuckets.** Couchstore is fixed at 1024 vBuckets on Linux; Magma can use 128 or
@@ -118,7 +161,7 @@ replicas. That asymmetry is its own invariant.
 ## Roadmap
 
 - [x] **Phase 0** — environment, cluster provisioning, DCP tap, SyncWrite decoding, `doctor`
-- [ ] **Phase 1** — workload driver; three-outcome recording (ok / fail / **indeterminate**), because
+- [x] **Phase 1** — workload driver; three-outcome recording (ok / fail / **indeterminate**), because
       an ambiguous write treated as failed produces phantom violations
 - [ ] **Phase 2** — full stream resumption: persisted failover logs and all five rollback cases
 - [ ] **Phase 3** — nemesis: `SIGSTOP`/`SIGCONT` freeze, `SIGKILL`, `iptables` REJECT vs DROP,
