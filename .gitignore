@@ -1,0 +1,4 @@
+/bin/
+/histories/
+/reports/
+*.jsonl

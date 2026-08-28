@@ -1,0 +1,103 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build and vet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "these files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: build
+        run: go build ./...
+
+      - name: test
+        run: go test -race ./...
+
+  shellcheck:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck cluster.sh scripts/*.sh
+
+  # Integration runs against a real single-node Couchbase. Single-node means
+  # majority == 1, so it cannot exercise the durability invariants that need a
+  # real quorum — it is a smoke test that the DCP tap still speaks the protocol
+  # after a server release. The multi-node invariant suite runs locally.
+  integration:
+    name: integration (single node)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: start couchbase
+        run: |
+          docker run -d --name cb --hostname cb -p 8091:8091 -p 11210:11210 \
+            couchbase/server:8.0.2
+          echo "127.0.0.1 cb" | sudo tee -a /etc/hosts
+
+      - name: wait for couchbase
+        run: |
+          for i in $(seq 1 60); do
+            if docker exec cb curl -sf -o /dev/null http://127.0.0.1:8091/pools; then
+              echo "up after ${i}s"; exit 0
+            fi
+            sleep 2
+          done
+          echo "couchbase never came up"; docker logs cb | tail -50; exit 1
+
+      - name: initialize
+        run: |
+          docker exec cb couchbase-cli cluster-init -c 127.0.0.1 \
+            --cluster-username Administrator --cluster-password highwater \
+            --services data --cluster-ramsize 512
+          for b in hw-r1 hw-r2; do
+            docker exec cb couchbase-cli bucket-create -c 127.0.0.1 \
+              -u Administrator -p highwater \
+              --bucket "$b" --bucket-type couchbase --storage-backend magma \
+              --bucket-ramsize 256 --bucket-replica 0 --num-vbuckets 128 --wait
+          done
+
+      - name: doctor
+        env:
+          HW_NODES: cb
+        run: go run ./cmd/highwater doctor
+
+      - name: server logs on failure
+        if: failure()
+        run: docker exec cb tail -100 /opt/couchbase/var/lib/couchbase/logs/memcached.log
