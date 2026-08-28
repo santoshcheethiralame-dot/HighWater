@@ -112,6 +112,11 @@ Four additive changes to `gocbcore`:
    dispatched by type assertion, so every existing `StreamObserver` implementation
    keeps compiling unchanged.
 
+Packaged for submission in
+[contrib/gocbcore-syncwrites](../../contrib/gocbcore-syncwrites/) — a clean diff
+against v10.9.3 with eleven tests, verified to apply, build and pass against a
+pristine checkout.
+
 ## Why this is worth upstreaming
 
 The change is additive and opt-in: nothing behaves differently unless a caller sets
