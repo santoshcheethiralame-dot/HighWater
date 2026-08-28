@@ -21,6 +21,7 @@ package observer
 
 import (
 	"sync"
+	"time"
 
 	"github.com/couchbase/gocbcore/v10"
 )
@@ -47,6 +48,9 @@ type VBState struct {
 
 	Mutations int
 	Deletions int
+	Prepares  int
+	Commits   int
+	Aborts    int
 	Snapshots int
 	V1Markers int
 	V2Markers int
@@ -73,6 +77,12 @@ type Stats struct {
 	MaxHCS    uint64
 	V1Markers int
 	V2Markers int
+
+	Prepares          int
+	Commits           int
+	Aborts            int
+	StillPending      int
+	OrphanResolutions int
 }
 
 // Recorder implements gocbcore.StreamObserver and accumulates per-vBucket state.
@@ -80,10 +90,35 @@ type Stats struct {
 type Recorder struct {
 	mu    sync.Mutex
 	state map[uint16]*VBState
+
+	pending           map[pendingKey]Pending
+	resolved          []Resolution
+	orphanResolutions int
+
+	// clock is a seam for tests. Latency measured here is consumer-side: the
+	// interval between this process observing a prepare and observing its
+	// resolution, which includes DCP transit and is therefore an upper bound on
+	// the server-side pending window, not a measurement of it.
+	clock func() time.Time
+}
+
+type pendingKey struct {
+	vb    uint16
+	seqNo uint64
+}
+
+func (r *Recorder) now() time.Time {
+	if r.clock != nil {
+		return r.clock()
+	}
+	return time.Now()
 }
 
 func NewRecorder() *Recorder {
-	return &Recorder{state: make(map[uint16]*VBState)}
+	return &Recorder{
+		state:   make(map[uint16]*VBState),
+		pending: make(map[pendingKey]Pending),
+	}
 }
 
 func (r *Recorder) vb(id uint16) *VBState {
@@ -116,6 +151,9 @@ func (r *Recorder) Stats() Stats {
 		st.Mutations += s.Mutations
 		st.Deletions += s.Deletions
 		st.Snapshots += s.Snapshots
+		st.Prepares += s.Prepares
+		st.Commits += s.Commits
+		st.Aborts += s.Aborts
 		st.V1Markers += s.V1Markers
 		st.V2Markers += s.V2Markers
 		st.Rollbacks += s.Rollbacks
@@ -132,6 +170,8 @@ func (r *Recorder) Stats() Stats {
 			st.MaxMVS = s.MaxVisibleSeqNo
 		}
 	}
+	st.StillPending = len(r.pending)
+	st.OrphanResolutions = r.orphanResolutions
 	return st
 }
 

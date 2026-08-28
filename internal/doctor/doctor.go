@@ -223,7 +223,7 @@ func checkDCP(ctx context.Context, cfg config.Cluster) (string, error) {
 	var st observer.Stats
 	for time.Now().Before(deadline) {
 		st = tap.Recorder.Stats()
-		if st.Mutations-before.Mutations >= n && st.MaxHCS > 0 {
+		if st.Commits-before.Commits >= n {
 			break
 		}
 		time.Sleep(250 * time.Millisecond)
@@ -238,19 +238,33 @@ func checkDCP(ctx context.Context, cfg config.Cluster) (string, error) {
 	// gocbcore does not decode — so the mutation count is the wrong signal. What
 	// matters is whether the marker carries the durability counters at all.
 
+	prepares := st.Prepares - before.Prepares
+	commits := st.Commits - before.Commits
+	aborts := st.Aborts - before.Aborts
+
 	switch {
 	case st.Snapshots == 0:
 		return "", fmt.Errorf("no snapshot markers received")
-	case st.MaxMVS == 0:
-		// MaxVisibleSeqNo appears in every V2 marker, so its absence means the
-		// producer is still sending V1 and there are no counters to read.
-		return "", fmt.Errorf("no V2 markers among %d snapshots (V1=%d) — negotiation did not take effect",
-			st.Snapshots, st.V1Markers)
-	case st.MaxHCS == 0:
-		return "", fmt.Errorf("V2 markers present (MVS=%d) but HighCompletedSeqNo never advanced",
-			st.MaxMVS)
+	case prepares == 0:
+		return "", fmt.Errorf("no DCP prepares observed after %d durable writes — "+
+			"sync writes not negotiated, or prepare decoding inactive", n)
+	case commits == 0:
+		return "", fmt.Errorf("saw %d prepares but no commits", prepares)
+	case commits < n:
+		return "", fmt.Errorf("saw %d prepares, %d commits, expected %d (%d aborts, %d pending, "+
+			"%d streams open of %d vbuckets, %d rollbacks, %d orphans)",
+			prepares, commits, n, aborts, st.StillPending,
+			st.Streams, st.VBuckets, st.Rollbacks, st.OrphanResolutions)
 	}
 
-	return fmt.Sprintf("V2 markers %d/%d, maxMVS=%d maxHPS=%d maxHCS=%d, %d rollbacks",
-		st.V2Markers, st.Snapshots, st.MaxMVS, st.MaxHPS, st.MaxHCS, st.Rollbacks), nil
+	var slowest time.Duration
+	for _, r := range tap.Recorder.Resolutions() {
+		if r.Latency > slowest {
+			slowest = r.Latency
+		}
+	}
+
+	return fmt.Sprintf("%d prepares -> %d commits (%d aborts), slowest %s, %d pending, %d orphans",
+		prepares, commits, aborts, slowest.Round(time.Millisecond),
+		st.StillPending, st.OrphanResolutions), nil
 }

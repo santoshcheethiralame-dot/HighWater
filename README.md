@@ -2,9 +2,11 @@
 
 Watching Couchbase's durability protocol from the inside, while breaking it from the outside.
 
-> **Status: Phase 0 — environment and DCP tap.** The harness can stand up a 3-node cluster, issue
-> durable writes, and stream the SyncWrite protocol's internal counters live. Fault injection and
-> invariant checking are next. See [Roadmap](#roadmap).
+> **Status: Phase 0 complete.** The harness stands up a 3-node cluster, issues durable writes, and
+> observes the SyncWrite protocol live — every prepare through to its commit or abort, per vBucket.
+> Doing so required extending `gocbcore`, which could not see SyncWrites at all:
+> see [finding 001](docs/findings/001-gocbcore-cannot-observe-syncwrites.md).
+> Fault injection and invariant checking are next.
 
 ---
 
@@ -32,20 +34,26 @@ Most chaos testing treats the database as a black box: hit it, see what breaks, 
 client responses. That misses the interesting half, because a client cannot distinguish "the write
 was never prepared" from "the write was prepared and then aborted."
 
-Couchbase does not require you to guess. A DCP snapshot marker carries three fields:
+Couchbase does not require you to guess. A durable write reaches a DCP consumer as a **prepare**,
+followed by either a **commit** or an **abort**:
 
-| Field | Meaning |
-|---|---|
-| `HighPreparedSeqNo` | how far durable-write **prepares** have been acknowledged |
-| `HighCompletedSeqNo` | how far durable writes have been **committed or aborted** |
-| `MaxVisibleSeqNo` | what a non-DCP client is allowed to **see** |
+```
+prepare  seqno 41  key=order::7  level=majority
+commit   prepared=41  commit=42          ← now durable and visible
+```
 
-Those are the SyncWrite state machine's own counters, streamed live, per vBucket. Highwater taps
-them with `gocbcore`'s DCP agent and correlates that internal timeline against what clients
-observed, while faults are injected underneath.
+Between those two messages the write is *pending*: it holds a sequence number, but readers are
+still served the previous value. **That interval is exactly where all four documented ambiguous
+outcomes live.** A client that times out, or whose node dies, inside that window genuinely cannot
+know whether its write survived — but an observer watching the stream can.
 
-That is the difference between running a chaos test against a database and instrumenting its
-replication protocol.
+Highwater tracks every prepare from arrival to resolution and correlates it against what the client
+saw, while faults are injected underneath. That is the difference between running a chaos test
+against a database and instrumenting its replication protocol.
+
+Snapshot markers carry three related counters — `HighPreparedSeqNo`, `HighCompletedSeqNo` and
+`MaxVisibleSeqNo` — but only on disk snapshots, where a resuming consumer needs them. Live
+durability state is in the prepare and commit messages themselves.
 
 ## Two things about DCP that shape everything here
 
@@ -64,14 +72,24 @@ mid-snapshot produces a view of the data that never existed.
 ```bash
 ./scripts/setup-wsl.sh     # Go, Docker Engine, tooling  (once)
 ./cluster.sh up            # 3-node cluster, 2 buckets   (~2 min first run)
-./cluster.sh hosts         # prints the /etc/hosts lines to add
 make doctor                # verify end to end
 ```
 
-`doctor` is the acceptance test. It resolves the node names, checks cluster health, validates the
-bucket topology, performs a durable write, then opens DCP streams on all 128 vBuckets and asserts
-that `HighCompletedSeqNo` actually advances. If that last check passes, the harness can see the
-durability protocol.
+`doctor` is the acceptance test:
+
+```
+✓ every node reachable           3/3 nodes answered
+✓ cluster healthy                3 nodes, 8.0.2-5503-enterprise
+✓ buckets configured             hw-r1(r=1,maj=2) hw-r2(r=2,maj=2) 128 vBuckets
+✓ durable write (majority)       acked in 6ms
+✓ DCP tap + SyncWrite counters   64 prepares -> 64 commits (0 aborts), slowest 6ms,
+                                 0 pending, 0 orphans
+```
+
+The last check is the one that matters. It taps DCP first, *then* writes — order matters, because
+streaming from seqno 0 serves a disk backfill of history whose SyncWrites settled long ago. It then
+asserts that every durable write is seen as a prepare and resolved by a commit. If that passes, the
+harness can watch the durability protocol run.
 
 ## Design notes
 
@@ -80,9 +98,18 @@ durability protocol.
 node** — the 1 GiB minimum applies only at 1024. So this choice gives 8× fewer DCP streams *and*
 lower memory, which is what makes the whole thing run on a laptop.
 
-**Static container IPs.** Couchbase's cluster map hands clients the nodes' own hostnames, and a DCP
-client connects to every node directly rather than through one endpoint. Fixed IPs plus
-`/etc/hosts` makes that resolvable and stable across restarts.
+**A probed subnet, not a fixed one.** Couchbase's cluster map hands clients the nodes' own
+addresses, and a DCP client connects to every node directly rather than through one endpoint — so
+those addresses must be reachable from wherever the harness runs. WSL2 puts its own `eth0` on a
+`172.x` range that varies per machine, and a Docker network overlapping it is *silently*
+unroutable: the longer host prefix wins and container traffic leaves via `eth0`. `cluster.sh`
+therefore probes for a subnet with no conflicting on-link route and records the result in
+`.highwater.env`, which the Go side reads. See
+[finding 000](docs/findings/000-wsl-docker-subnet-collision.md).
+
+**A patched `gocbcore`.** Carried by a `replace` directive, because the stock library cannot
+observe SyncWrites at all. Four additive changes, detailed in
+[finding 001](docs/findings/001-gocbcore-cannot-observe-syncwrites.md) — worth upstreaming.
 
 **Two buckets.** `hw-r1` has one replica (majority 2 of 3 — the ordinary case). `hw-r2` has two
 replicas, where majority is *still* 2, so a durable write is acknowledged by a minority of
@@ -90,7 +117,7 @@ replicas. That asymmetry is its own invariant.
 
 ## Roadmap
 
-- [x] **Phase 0** — environment, cluster provisioning, DCP tap, `doctor`
+- [x] **Phase 0** — environment, cluster provisioning, DCP tap, SyncWrite decoding, `doctor`
 - [ ] **Phase 1** — workload driver; three-outcome recording (ok / fail / **indeterminate**), because
       an ambiguous write treated as failed produces phantom violations
 - [ ] **Phase 2** — full stream resumption: persisted failover logs and all five rollback cases

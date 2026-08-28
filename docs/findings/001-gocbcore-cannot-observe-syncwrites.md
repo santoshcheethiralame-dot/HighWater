@@ -2,7 +2,7 @@
 
 **Category:** SDK capability gap (upstream)
 **Affects:** `github.com/couchbase/gocbcore/v10` v10.9.3, Couchbase Server 8.0.2
-**Status:** confirmed by wire-level measurement; local patch in progress
+**Status:** confirmed by wire-level measurement; **resolved by a local patch** — upstream candidate
 
 ## Claim
 
@@ -89,22 +89,50 @@ extend the library.
 Key follows extras; value optional; datatype in the header. The consumer must not
 reply. Commit and abort opcodes still to be confirmed from the source.
 
-## Status
+## Resolution
 
-A local `replace` directive points at a patched gocbcore that adds
-`DCPConfig.UseSyncWrites` and sends the control. That part is verified working —
-the control is accepted and V2.2 markers are negotiated. Decoding prepare, commit
-and abort is the remaining work, and is what this finding blocks on.
+Patched locally and verified against a live cluster. The harness now observes the
+protocol end to end:
 
-If it holds up, it is worth proposing upstream via Gerrit: the change is additive,
-opt-in, and the wire formats are already documented in `kv_engine`.
+```
+✓ DCP tap + SyncWrite counters   64 prepares -> 64 commits (0 aborts),
+                                 slowest 6ms, 0 pending, 0 orphans
+```
+
+Four additive changes to `gocbcore`:
+
+1. **`DCPConfig.UseSyncWrites`** — sends the `enable_sync_writes` control.
+2. **Opcodes in `memd`** — `CmdDcpPrepare` (0x60), `CmdDcpSeqnoAcknowledged`
+   (0x61), `CmdDcpCommit` (0x62), `CmdDcpAbort` (0x63), and their `Name()` entries.
+3. **`cidSupportedOps`** — prepare, commit and abort added. Without this the packet
+   layer does not strip the leading ULEB128 collection ID, so keys arrive with a
+   binary prefix and `CollectionID` is always zero. Easy to miss: it produces
+   plausible-looking keys rather than an error.
+4. **Decoding plus `StreamObserverSyncWrites`** — a separate *optional* interface
+   dispatched by type assertion, so every existing `StreamObserver` implementation
+   keeps compiling unchanged.
+
+## Why this is worth upstreaming
+
+The change is additive and opt-in: nothing behaves differently unless a caller sets
+`UseSyncWrites` and implements the new interface. The wire formats are already
+documented in `kv_engine`. And without it `enable_sync_writes` is a footgun —
+negotiating it makes durable writes *disappear* from a consumer rather than become
+visible, with no error to explain why.
 
 ## Caveats
 
-- Confirmed against one server version (8.0.2-5503-enterprise) and one SDK version.
-- The V1/V2 split on live vs backfill snapshots is inferred from the measurement
-  plus `DcpProducer::control()`; the marker-version selection code in
-  `active_stream.cc` has not yet been read directly, so the *reason* is
-  well-supported but not proven from source.
-- `cbstats dcp` was not successfully used to confirm the negotiated flags
-  server-side. Doing so would make this airtight.
+- Confirmed against one server version (8.0.2-5503-enterprise) and gocbcore v10.9.3.
+- Commit and abort opcode values come from `include/mcbp/protocol/opcode.h`;
+  prepare's extras layout from the DCP command docs. Both are corroborated by the
+  decoder working against a live server, which is stronger than either source alone.
+- `DcpSeqnoAcknowledged` (0x61) is defined but not handled: it flows
+  consumer to producer, so a passive observer never receives it.
+- The V1/V2 marker split on live versus backfill snapshots is still inferred rather
+  than read from `active_stream.cc`. It no longer blocks anything, since the
+  counters now come from prepare/commit rather than from markers, but the gap stands.
+- Latency reported here is consumer-side and includes DCP transit, so it is an upper
+  bound on the server's pending window, not a measurement of it.
+- `cbstats dcp` was never successfully used to confirm the negotiated flags
+  server-side. The behaviour is now proven by observation instead, but that
+  cross-check would still be worth having.
