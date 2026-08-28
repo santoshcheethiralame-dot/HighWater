@@ -2,11 +2,12 @@
 
 Watching Couchbase's durability protocol from the inside, while breaking it from the outside.
 
-> **Status: Phase 0 complete.** The harness stands up a 3-node cluster, issues durable writes, and
-> observes the SyncWrite protocol live — every prepare through to its commit or abort, per vBucket.
-> Doing so required extending `gocbcore`, which could not see SyncWrites at all:
-> see [finding 001](docs/findings/001-gocbcore-cannot-observe-syncwrites.md).
-> Fault injection and invariant checking are next.
+> **Status: first invariant decided.** The harness stands up a 3-node cluster, drives concurrent
+> durable writes, kills nodes underneath them, and watches every SyncWrite from prepare to commit or
+> abort. Under repeated node kills, **no acknowledged durable write was ever aborted** — verified by
+> exact correlation, not inference. Observing any of this required extending `gocbcore`, which could
+> not see SyncWrites at all: see
+> [finding 001](docs/findings/001-gocbcore-cannot-observe-syncwrites.md).
 
 ---
 
@@ -133,6 +134,55 @@ A durability comparison falls straight out, same seed shape, same cluster:
 |---|---|
 | `majority` | 664 ops/sec |
 | `persistToMajority` | 238 ops/sec |
+
+## Breaking it
+
+```bash
+./bin/highwater run -seed 4004 -duration 50s -workers 10 -keys 12 \
+    -durability majority -faults kill -every 12s -hold 9s
+./bin/highwater check -seed 4004
+```
+
+Faults go through Docker's own API rather than tooling inside the container: `pause` uses the
+cgroup freezer, `network disconnect` gives a real partition without needing `NET_ADMIN`. Both work
+against the stock Couchbase image with nothing installed.
+
+| Fault | Mechanism | Why it earns its place |
+|---|---|---|
+| `freeze` | cgroup freezer | The node keeps its TCP connections and cluster membership but answers nothing — Couchbase's documented "disk unresponsive but not returning errors" auto-failover trigger. A killed node can never show you this |
+| `kill` | SIGKILL | No chance to flush. Tests whether an acknowledged write was *really* durable |
+| `stop` | graceful shutdown | The contrast with `kill` is the point: anything surviving `stop` but not `kill` was only durable in memory |
+| `partition` | network disconnect | The node keeps running and still believes it is in the cluster. Both sides make progress — the split-brain condition |
+
+Faults are seeded and **always** recovered, including when a run is cancelled mid-fault: recovery
+runs on a context detached from the parent, because a harness that leaves a cluster wedged is worse
+than one that finds nothing.
+
+### Result: the first decided invariant
+
+*An acknowledged durable write must never be aborted.* Ten clients at `majority`, two node kills:
+
+```
+prepares 4934 -> commits 4888, aborts 45, still pending 1
+
+aborted prepares: 45
+  matched to a client write: 39  (39 indeterminate, 0 failed, 0 acknowledged)
+  every aborted prepare was reported to its client as indeterminate or failed
+
+no durability violations found
+```
+
+Every abort belonged to a write whose client had already been told the outcome was unknown. That is
+Couchbase honouring its guarantee.
+
+The join is **exact, not suggestive**. Every write carries a globally unique value and `DcpPrepare`
+carries the payload, so an aborted prepare names the one client operation that issued it. An earlier
+version joined on key alone — with ~600 acknowledged and ~11 indeterminate writes per key, an
+indeterminate write nearby proves nothing about which one was aborted.
+
+`check` reports the prepare accounting first and refuses to trust its own conclusions if
+`commits + aborts + pending ≠ prepares`, because a shortfall means the tap lost messages rather
+than that the server misbehaved.
 
 ## Design notes
 
